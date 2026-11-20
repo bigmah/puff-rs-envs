@@ -18,3 +18,6 @@ logs/
 *.z64
 *.n64
 *.v64
+
+# Monkey Target runs (a round's seed and inputs): the best are copied into demos/
+runs/

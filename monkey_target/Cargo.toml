@@ -1,0 +1,15 @@
+[package]
+name = "monkey-target"
+version = "0.1.0"
+edition = "2021"
+description = "Super Monkey Ball 2's Monkey Target as an env for puff-rs: the decompiled game, headless, on wasmtime"
+publish = false
+
+[[bin]]
+name = "monkey-target"
+path = "src/main.rs"
+
+[dependencies]
+puff-rs = { git = "https://github.com/bigmah/puff-rs", branch = "main" }
+# The game is a wasm module (the flying repo's rl/ build); one instance of it per env
+wasmtime = { version = "50", default-features = false, features = ["cranelift", "runtime", "std", "parallel-compilation"] }

@@ -1,4 +1,4 @@
-.PHONY: setup trainer build play train eval sm64 sm64-state sm64-train sm64-explore sm64-robustify sm64-speedrun sm64-picture sm64-watch sm64-replay sm64-demo sm64-bench bevy-train bevy-eval bevy-score bevy-bench bevy-test
+.PHONY: setup trainer build play train eval sm64 sm64-state sm64-train sm64-explore sm64-robustify sm64-speedrun sm64-picture sm64-watch sm64-replay sm64-demo sm64-bench bevy-train bevy-eval bevy-score bevy-bench bevy-test monkey-target-game mt-build mt-train mt-eval mt-bench mt-check mt-watch mt-video
 
 # Which env to build and train: one in envs/. Each builds into a library of its own
 # (build/cenv_<env>.dylib, or .so), so building one leaves the others as they are.
@@ -138,3 +138,45 @@ bevy-bench:
 
 bevy-test:
 	$(BEVY_CARGO) test --release -p bevy-envs
+
+# --- Monkey Target (monkey_target/): Super Monkey Ball 2, the decompiled game --------
+# The game is the flying repo's headless build (its rl/ directory, branch rl-env), a
+# wasm module run on wasmtime, one copy per env. FLYING is that checkout. Runs (a round's
+# seed and inputs) go to runs/monkey_target/course<N>/; the page replays them.
+FLYING ?= $(CURDIR)/../flying
+MT = FLYING=$(FLYING) ./target/release/monkey-target
+COURSE ?= 1
+RUN ?= runs/monkey_target/course$(COURSE)/best.json
+
+# The headless game: build-rl/monkey_target.wasm in the flying checkout (needs Emscripten)
+monkey-target-game:
+	cd $(FLYING) && { [ -f build-rl/build.ninja ] || emcmake cmake -S . -B build-rl -G Ninja -DFLYING_RL=ON; } && ninja -C build-rl
+
+mt-build: monkey-target-game
+	$(BEVY_CARGO) build --release -p monkey-target
+
+mt-train: mt-build
+	$(MT) train monkey_target --env.course=$(COURSE) $(ARGS)
+
+# The most trained checkpoint, scored over many rounds
+mt-eval: mt-build
+	$(MT) eval monkey_target latest --headless --env.course=$(COURSE) $(ARGS)
+
+# Frames a second, one game and one per core
+mt-bench: mt-build
+	$(MT) bench
+
+# Replays RUN (the best on file) in a fresh game: does it score what it says?
+mt-check: mt-build
+	$(MT) check $(RUN)
+
+# Watch RUN in your browser: the page, served by the flying checkout's ./serve.sh (8080)
+mt-watch:
+	mkdir -p $(FLYING)/build/runs && cp $(RUN) $(FLYING)/build/runs/watch.json
+	open "http://localhost:8080/?replay=runs/watch.json"
+
+# RUN played in the page in Chrome, checked against its score, and recorded to VIDEO
+VIDEO ?= demos/monkey-target/course$(COURSE)-best.mp4
+mt-video:
+	mkdir -p $(dir $(VIDEO))
+	cd $(FLYING) && node rl/replay.mjs $(abspath $(RUN)) --video $(abspath $(VIDEO))

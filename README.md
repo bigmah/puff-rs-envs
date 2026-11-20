@@ -20,6 +20,7 @@ What's here:
 
 - **Super Mario 64** (`envs/sm64/`). The real cartridge as an environment. [N64Bundler](https://github.com/bigmah/n64bundler) statically recompiles your ROM to native code, one copy of the game runs per agent, and the task is to get one named star as fast as possible.
 - **Bloons TD 3** (`envs/bloons/`), on the native Rust port of the game's simulation.
+- **Monkey Target** (`monkey_target/`), Super Monkey Ball 2's, on the decompiled game itself: the [flying](../flying) repo's headless build, one copy per env on wasmtime. The reward is the round's score, then its speed, and the best runs replay in the browser.
 - **Small PufferLib C envs**: a platformer (`envs/platformer/`, trains to the flag in 45 seconds), `sort` and `kronecker_factorization`.
 
 The trainer isn't here. Cargo fetches puff-rs, and `src/main.rs` hands it this repo's envs.
@@ -91,6 +92,8 @@ envs/platformer/      platformer.h (the env), platformer.c (human play), platfor
 envs/sort/, envs/kronecker_factorization/
 bevy/                 bevy-envs: envs on puff-rs-bevy (Bevy + Avian physics): Pusher,
                       SO-101 in 2D and 3D, bevy-envs (pufferl for them), bevy-bench
+monkey_target/        Monkey Target: game.rs (the game on wasmtime), env.rs, main.rs
+                      (pufferl, bench, check), config/monkey_target.ini
 demos/peach-slide/    the slide's record runs: inputs, route traces, videos, notes
 demos/wild-blue/      Shoot into the Wild Blue's record run
 PLAN-text-agent.md    a plan for a text-prompted agent, frames in and actions out
@@ -98,7 +101,7 @@ vendor/PufferLib      submodule, branch 5.0: the C env headers (pufferenv.h, ini
 vendor/n64bundler     submodule
 ```
 
-`build/`, `target/`, `checkpoints/`, `logs/` and ROMs are gitignored.
+`build/`, `target/`, `checkpoints/`, `logs/`, `runs/` and ROMs are gitignored.
 
 ## Super Mario 64
 
@@ -273,6 +276,29 @@ The first track on easy, in the native Rust port of the game ([bigmah/bloons](ht
 make train ENV=bloons
 make eval ENV=bloons
 ```
+
+## Monkey Target
+
+Super Monkey Ball 2's Monkey Target: roll down the ramp, spread the wings, glide over the sea, and fold them to drop the ball onto a target. The game is the decompiled one, not a reimplementation: the [flying](../flying) repo (branch `rl-env`, its `rl/` directory) builds the same game code as its browser port into a headless wasm module, which runs here on wasmtime, one copy per env. A copy's state is its wasm memory (48 MB), so a round starts by copying a saved one back, in half a millisecond. One copy runs about 80,000 frames a second on an M4 Pro, all fourteen cores about 700,000.
+
+```sh
+make mt-train                 # course 1, the three targets; COURSE=2 or 3 for the others
+make mt-check                 # replay the best run on file in a fresh game: same score?
+make mt-watch                 # watch it in your browser (flying's ./serve.sh, port 8080)
+make mt-video                 # record it from the page to demos/monkey-target/
+```
+
+`make mt-build` builds the headless game in the flying checkout (Emscripten) and then the env, with the 1.99 toolchain as the Bevy envs are (wasmtime wants a newer rustc than stable). `FLYING` names the checkout; by default it is beside this one.
+
+- **An episode** is a round, from the frame the ball can first be steered (on the ramp, after the countdown) to the frame the game finishes it: the ball at rest and its points counted, or sunk. Each starts from one of 32 saved starts, a round seeded from 1..32. The seed is the round's wind and every other random number in it.
+- **Actions**, ten a second: the stick's x and y, five places each, and the wings, spread or folded. The env presses A when the wings aren't as asked and the game would take it.
+- **Observations:** 43 floats. The ball (position, velocity, speed), the wind, the wings, the monkey's pitch and heading, the player's state (counters, flags, the ball's state one-hot), the time, the score so far, and the vector to the course's best zone.
+- **Reward:** the game's score as it comes (bananas in the air, then the zone's points), over 1000; and for a round that scores, up to half a point for finishing it sooner, so speed only ranks rounds of the same score. To find the targets at all, a small reward each step for coming closer to the course's best zone (`[env] progress`, 0.2: about 0.37 for the whole flight). A landing bonus near it (`[env] landing`) and potential-based shaping (`[env] approach`) are there too, off.
+- **Runs:** every round is checked against the best on file, and the best go to `runs/monkey_target/course<N>/`: `best.json` (the highest score, and the fastest at it) and `score_<S>.json` (the fastest round at each score). A run is its seed and the pad on every frame, and the page replays it to the frame: `?replay=` in flying, which `make mt-watch` and `make mt-video` use.
+
+The zones are found by looking down at the course from the game: course 1 has three targets in a line, bullseyes of 400, 750 and 1000 points at 500, 1000 and 1500 units out, with rings of 10 to 300 round them.
+
+**So far, course 1:** 150M steps (about 55 minutes at 47K steps a second, 6 game frames a step) found rounds of 400, 440 and then 760 points; the best, 760 in 33.4 s from seed 5, is [`demos/monkey-target/course1-best.mp4`](demos/monkey-target/course1-best.mp4). The policy itself learns to glide out to the targets but rarely lands on one: the records come from its exploration.
 
 ## Bevy envs
 
