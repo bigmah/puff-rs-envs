@@ -607,6 +607,97 @@ static int trim(int count_paths, char** paths) {
     return failures > 0;
 }
 
+/* Export one or more .demo runs to a PUFBC001 behavioral cloning dataset:
+ * replays each demo through the exact observation pipeline and recovers the
+ * discrete (stick_dir, A, B, Z) actions in Mario's frame. */
+static int export_bc(const char* out_path, int count_paths, char** paths) {
+    SM64* env = make_env(0, 0);
+    FILE* out = fopen(out_path, "wb");
+    if (out == NULL) {
+        perror(out_path);
+        puf_close(env);
+        return 1;
+    }
+    uint32_t header[4] = {(uint32_t)sm64_obs_size, (uint32_t)NUM_ATNS, 0u, 0u};
+    fwrite("PUFBC001", 1, 8, out);
+    fwrite(header, sizeof(uint32_t), 4, out);
+
+    uint32_t total_steps = 0;
+    int exported_runs = 0;
+    int step_frames = env->frameskip > 0 ? env->frameskip : 2;
+    for (int p = 0; p < count_paths; p++) {
+        int count, frames;
+        SM64Input* inputs = sm64_demo_read(paths[p], &count, &frames);
+        if (inputs == NULL) {
+            fprintf(stderr, "sm64_tool export-bc: skipping %s (not a demo)\n", paths[p]);
+            continue;
+        }
+        puf_reset(env);
+        int first_step = 1;
+        int run_steps = 0;
+        for (int k = 0; k < count; k++) {
+            int rem = inputs[k].frames;
+            while (rem > 0) {
+                int dt = rem < step_frames ? rem : step_frames;
+                uint32_t acts[NUM_ATNS] = {0};
+                float sx = inputs[k].stick_x, sy = inputs[k].stick_y;
+                if (sx * sx + sy * sy >= 1e-4f) {
+                    float angle_rad = atan2f(sx, -sy);
+                    int angle = (int)lroundf(angle_rad * (65536.0f / (2.0f * (float)M_PI))) & 0xFFFF;
+                    int wanted = (angle + sm64_camera_yaw(env)) & 0xFFFF;
+                    int rel = (wanted - sm64_face_yaw(env)) & 0xFFFF;
+                    int sector = 65536 / STICK_DIRECTIONS;
+                    int bin = ((rel + sector / 2) & 0xFFFF) / sector;
+                    acts[0] = (uint32_t)(1 + (bin % STICK_DIRECTIONS));
+                }
+                acts[1] = (inputs[k].buttons & BUTTON_A) ? 1u : 0u;
+                acts[2] = (inputs[k].buttons & BUTTON_B) ? 1u : 0u;
+                acts[3] = (inputs[k].buttons & BUTTON_Z) ? 1u : 0u;
+
+                float terminal = first_step ? 1.0f : 0.0f;
+                fwrite(env->agents[0].observations, sizeof(float), (size_t)sm64_obs_size, out);
+                fwrite(acts, sizeof(uint32_t), NUM_ATNS, out);
+                fwrite(&terminal, sizeof(float), 1, out);
+                first_step = 0;
+                total_steps++;
+                run_steps++;
+
+                n64gym_pad(&env->gym, inputs[k].buttons, sx, sy);
+                if (!n64gym_step(&env->gym, dt)) {
+                    fprintf(stderr, "sm64_tool export-bc: game stopped replaying %s: %s\n", paths[p], env->gym.error);
+                    free(inputs);
+                    fclose(out);
+                    puf_close(env);
+                    return 1;
+                }
+                env->tick += dt;
+                env->trail_frames += dt;
+                float x = sm64_pos(env, 0), z = sm64_pos(env, 2);
+                float moved = sqrtf((x - env->last_x) * (x - env->last_x) + (z - env->last_z) * (z - env->last_z));
+                env->last_x = x;
+                env->last_z = z;
+                sm64_write_observations(env, moved / (float)dt);
+                rem -= dt;
+                if (sm64_goal_reached(env)) {
+                    rem = 0;
+                    k = count;
+                    break;
+                }
+            }
+        }
+        printf("  %s: %d steps (%d frames)\n", paths[p], run_steps, frames);
+        exported_runs++;
+        free(inputs);
+    }
+    header[2] = total_steps;
+    fseek(out, 8, SEEK_SET);
+    fwrite(header, sizeof(uint32_t), 4, out);
+    fclose(out);
+    puf_close(env);
+    printf("wrote %s (%u steps from %d runs, obs_size=%d)\n", out_path, total_steps, exported_runs, sm64_obs_size);
+    return total_steps > 0 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     read_config(argc, argv);
     const char* what = positionals > 0 ? positional[0] : "probe";
@@ -663,8 +754,15 @@ int main(int argc, char** argv) {
         char* demo = (char*)sm64_demo_path();
         return trim(positionals > 1 ? positionals - 1 : 1, positionals > 1 ? positional + 1 : &demo);
     }
+    if (strcmp(what, "export-bc") == 0) {
+        char default_out[1200];
+        snprintf(default_out, sizeof(default_out), "%s/demo.bc", sm64_dir);
+        const char* out_path = positionals > 1 ? positional[1] : default_out;
+        char* demo = (char*)sm64_demo_path();
+        return export_bc(out_path, positionals > 2 ? positionals - 2 : 1, positionals > 2 ? positional + 2 : &demo);
+    }
     printf("usage: sm64_tool [courses | state | watch [forward|random] | probe [forward|random] | bench [games]\n"
            "                 | explore [games] [seconds] | replay [watch] [file] | record [file] [out.mp4]\n"
-           "                 | trim [file...]] [--config FILE] [--env.key value ...]\n");
+           "                 | trim [file...] | export-bc [out.bc] [demo...]] [--config FILE] [--env.key value ...]\n");
     return 2;
 }

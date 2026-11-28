@@ -1,4 +1,4 @@
-.PHONY: setup trainer build play train eval sm64 sm64-state sm64-train sm64-explore sm64-robustify sm64-speedrun sm64-picture sm64-watch sm64-replay sm64-demo sm64-bench bevy-train bevy-eval bevy-score bevy-bench bevy-test monkey-target-game mt-build mt-train mt-eval mt-bench mt-check mt-watch mt-video
+.PHONY: setup trainer build play train eval sm64 sm64-state sm64-train sm64-explore sm64-bc sm64-robustify sm64-speedrun sm64-picture sm64-watch sm64-replay sm64-demo sm64-bench bevy-train bevy-eval bevy-score bevy-bench bevy-test monkey-target-game mt-build mt-train mt-eval mt-bench mt-check mt-watch mt-video
 
 # Which env to build and train: one in envs/. Each builds into a library of its own
 # (build/cenv_<env>.dylib, or .so), so building one leaves the others as they are.
@@ -67,19 +67,20 @@ sm64-train: sm64
 sm64-explore: sm64
 	./build/sm64_tool explore $(or $(GAMES),8) $(or $(SECONDS),600) $(STAR_CONFIG)
 
-# Go-Explore's second phase: train a policy to get the star from the real start,
-# working back along that run, with only the star and the clock paying. Every
-# star it gets faster than the run becomes the run for the next time.
-# Advantages are normalized (norm_adv), which is 4.0's and not 5.0's: without it
-# the slide learned nothing in 1.5M steps. The discount is 0.999 rather than
-# 5.0's 0.995, at which a star 400 frames off is worth a third. Entropy is bought
-# at a fixed price rather than held at sm64.ini's target, and the learning rate
-# is a third of PufferLib's 0.015: see the README.
-sm64-robustify: sm64
+# Export the star's fastest demo(s) to a behavioral cloning dataset (PUFBC001).
+sm64-bc: sm64
+	./build/sm64_tool export-bc build/sm64/$(STAR)/demo.bc build/sm64/$(STAR)/fastest.demo $(wildcard build/sm64/$(STAR)/fastest/*.demo) $(STAR_CONFIG)
+
+# Go-Explore's second phase: BC warm-start on the fastest demo(s), then backward-frontier
+# PPO with dense demo-waypoint shaping and a decaying BC anchor so the policy learns the
+# whole route from frame 0 without losing the demo.
+sm64-robustify: sm64-bc
 	$(PUFFERL) train sm64 $(STAR_RUN) --env.backward 0.8 --env.go-explore 0 \
+		--env.random-start 0 --env.demo-waypoint 1.0 \
 		--env.novelty 0 --env.novelty-episode 0 \
+		--train.bc-path build/sm64/$(STAR)/demo.bc --train.bc-epochs 250 --train.bc-lr 0.02 --train.bc-coef 0.1 \
 		--train.target-entropy 0 --train.ent-coef 0.005 --train.learning-rate 0.005 \
-		--train.norm-adv 1 --train.gamma 0.999 --train.gae-lambda 0.95 --train.minibatch-size 1024 $(ARGS)
+		--train.norm-adv 1 --train.gamma 0.999 --train.gae-lambda 0.95 $(ARGS)
 
 # Everything at once, for the fastest run to the star: Go-Explore with cells
 # that tell speed and heading apart, most episodes started from the archive and
@@ -94,10 +95,10 @@ sm64-speedrun: sm64
 		--train.ent-coef-damping 0.5 $(ARGS)
 
 # Train with the policy looking at the game: an 80 by 60 picture of it in the
-# observation, through a small convolutional net. About a quarter of the speed.
-# Watch one with: make sm64-watch ARGS="--env.picture-width 80 --env.picture-height 60"
+# observation, through a small convolutional net (recurrent on for visual state).
+# Watch one with: make sm64-watch ARGS="--env.picture-width 80 --env.picture-height 60 --policy.recurrent 1"
 sm64-picture: sm64
-	$(PUFFERL) train sm64 $(STAR_RUN) --env.picture-width 80 --env.picture-height 60 $(ARGS)
+	$(PUFFERL) train sm64 $(STAR_RUN) --env.picture-width 80 --env.picture-height 60 --policy.recurrent 1 $(ARGS)
 
 # Watch the star's most trained checkpoint start where the task does and go for
 # it, in a window, at the speed a console ran

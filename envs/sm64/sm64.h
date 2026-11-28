@@ -213,8 +213,28 @@ typedef float obs_t;
 #define M_FLOOR_HEIGHT 0x70     /* f32 */
 #define M_FLOOR_ANGLE 0x74      /* s16 */
 #define M_WATER_LEVEL 0x76      /* s16 */
+#define M_AREA 0x90             /* struct Area* */
+#define M_NUM_COINS 0xA8        /* s16 */
 #define M_HEALTH 0xAE           /* s16, 0x880 is full and under 0x100 is dead */
 #define M_PEAK_HEIGHT 0xBC      /* f32, the top of the current jump or fall */
+
+/* struct Area -> struct Camera -> yaw (verified in update_mario_joystick_inputs at 0x80253A14) */
+#define AREA_CAMERA 0x24        /* struct Camera* */
+#define CAMERA_YAW 0x02         /* s16 */
+
+/* gHudDisplay (verified at 0x80249620): timer ticks at 30 Hz on timed stars like pss-2 */
+#define HUD_FLAGS 0x8033B26A    /* s16 */
+#define HUD_FLAG_TIMER 0x0040
+#define HUD_TIMER 0x8033B26C    /* u16 */
+
+/* gObjectPool: 240 objects of 0x260 bytes */
+#define OBJECT_POOL 0x8033D488
+#define OBJECT_POOL_SIZE 240
+#define OBJECT_SIZE 0x260
+#define OBJ_ACTIVE_FLAGS 0x74   /* s16 */
+#define OBJ_POS 0xA0            /* Vec3f */
+#define OBJ_INTERACT_TYPE 0x130 /* u32 */
+#define INTERACT_PLAYER 0x00000001u
 
 /* struct Surface: a triangle of the course's collision */
 #define SURFACE_TYPE 0x00       /* s16 */
@@ -223,13 +243,14 @@ typedef float obs_t;
 #define SURFACE_NORMAL_Y 0x20
 #define SURFACE_ORIGIN_OFFSET 0x28 /* f32 */
 
-/* gStaticSurfacePartition: the course's fixed collision, cut into 16 by 16
- * columns of 1024 units, each three lists (floors, ceilings, walls) of
- * struct SurfaceNode { next, surface }, the floors highest first. The game's
- * own find_floor walks these; so do the floor probes. Checked against the
- * running game: the floor it finds under Mario is mario->floor, at
- * mario->floorHeight (`sm64_tool floors`). */
+/* gStaticSurfacePartition and gDynamicSurfacePartition (verified in find_floor at 0x80381A28
+ * and find_wall_collisions at 0x80380F8C): 16x16 columns of 1024 units, each 3 lists
+ * (offset +0 floors, +8 ceilings, +16 walls) of struct SurfaceNode { next, surface }. */
 #define STATIC_SURFACE_PARTITION 0x8038BE98
+#define DYNAMIC_SURFACE_PARTITION 0x8038D698
+#define PARTITION_FLOORS 0
+#define PARTITION_CEILS 8
+#define PARTITION_WALLS 16
 #define PARTITION_CELLS 16
 #define PARTITION_CELL_SIZE 1024
 
@@ -393,13 +414,18 @@ static int sm64_goal_parse(const char* star, int act, SM64Goal* goal, char* erro
 #define PROBE_DIRECTIONS 8
 #define PROBE_DISTANCES 4
 #define PROBES (PROBE_DIRECTIONS * PROBE_DISTANCES)
+#define WALL_PROBES 8
+#define WALL_PROBE_REACH 400.0f
+#define NEAR_OBJECTS 4
+#define NEAR_OBJECT_FEATURES 5
 
 /* The observation, in the order it is written: everything about Mario that can
- * be read out of the console's memory, the floor around him, where the star is
- * from him, and the clock. */
+ * be read out of the console's memory, the floor and walls around him, nearby
+ * interactable objects, where the star is from him, and the clock. */
 enum {
     OBS_POS_X, OBS_POS_Y, OBS_POS_Z,
     OBS_VEL_X, OBS_VEL_Y, OBS_VEL_Z,
+    OBS_VEL_RIGHT, OBS_VEL_FWD,          /* horizontal velocity in Mario's facing frame */
     OBS_FORWARD_VEL,
     OBS_SPEED,               /* ground covered last step, per frame */
     OBS_FACE_SIN, OBS_FACE_COS,
@@ -407,6 +433,7 @@ enum {
     OBS_ANGLE_VEL_X, OBS_ANGLE_VEL_Y, OBS_ANGLE_VEL_Z,
     OBS_SLIDE_YAW_SIN, OBS_SLIDE_YAW_COS, /* relative to the facing */
     OBS_SLIDE_VEL_X, OBS_SLIDE_VEL_Z,
+    OBS_SLIDE_VEL_RIGHT, OBS_SLIDE_VEL_FWD, /* slide velocity in Mario's facing frame */
     OBS_TWIRL_YAW_SIN, OBS_TWIRL_YAW_COS,
     OBS_INTENDED_MAG,
     OBS_INTENDED_SIN, OBS_INTENDED_COS,   /* relative to the facing */
@@ -420,6 +447,7 @@ enum {
     OBS_CEIL,
     OBS_WATER,
     OBS_HEALTH,
+    OBS_COINS,
     OBS_PEAK_ABOVE,          /* how far below the top of his jump or fall he is */
     OBS_FRAMES_SINCE_A, OBS_FRAMES_SINCE_B,
     OBS_WALL_KICK_TIMER, OBS_DOUBLE_JUMP_TIMER, OBS_INVINC_TIMER,
@@ -432,11 +460,18 @@ enum {
     OBS_INPUT = OBS_PREV_ID + ACT_IDS,             /* INPUT_* bits */
     OBS_MARIO_FLAGS = OBS_INPUT + INPUT_BITS,      /* MARIO_* bits, the low 16 */
     OBS_PROBES = OBS_MARIO_FLAGS + 16,             /* the floor around him, PROBES of them */
-    OBS_STAR_KNOWN = OBS_PROBES + PROBES,          /* 1 when the config says where the star is */
+    OBS_WALL_PROBES = OBS_PROBES + PROBES,         /* wall closeness in 8 directions around him */
+    OBS_NEAR_OBJECTS = OBS_WALL_PROBES + WALL_PROBES, /* NEAR_OBJECTS × 5 egocentric features */
+    OBS_STAR_KNOWN = OBS_NEAR_OBJECTS + NEAR_OBJECTS * NEAR_OBJECT_FEATURES, /* 1 when the config says where the star is */
     OBS_STAR_DX, OBS_STAR_DY, OBS_STAR_DZ,
+    OBS_STAR_RIGHT, OBS_STAR_FWD,                  /* star delta in Mario's facing frame */
     OBS_STAR_DISTANCE,
     OBS_STAR_SIN, OBS_STAR_COS, /* the star's direction, relative to the facing */
-    OBS_STAR_PROGRESS,          /* the closest he has been this episode, as a share of the way from the start */
+    OBS_STAR_PROGRESS,          /* best progress this episode (by way when progress_way is on) */
+    OBS_WAY_LEFT,               /* normalized graph way remaining from current cube, or 1 if unknown */
+    OBS_RACING,                 /* 1 if held to max_ticks, 0 if exploring on explore_ticks */
+    OBS_TRAIL_TIME,             /* total frames since savestate / max_ticks */
+    OBS_HUD_TIMER,              /* game's own HUD timer / max_ticks (e.g. pss-2 21s timer) */
     OBS_TIME_LEFT,
     NUM_OBS
 };
@@ -524,6 +559,8 @@ struct Env {
     int backward_step;    /* frames the frontier moves back at a time */
     float backward_rate;  /* the star rate from the frontier that moves it back */
     int backward_start;   /* frames before the star the frontier begins at; 0 is backward_step */
+    float demo_waypoint;  /* dense waypoint shaping along fastest.demo while robustifying; 0 is off */
+    int archive_cache;    /* max hot archive savestates kept to skip lockstep replays; 0 is off */
     int window;           /* draw the game, for watching a policy play */
     int picture_width;    /* the game's picture in the observation, shrunk to this; 0 is none */
     int picture_height;
@@ -537,9 +574,12 @@ struct Env {
     uint32_t episode;     /* counts up from 1, to mark which cubes this episode has entered */
     uint32_t* entered;    /* the episode that last entered each cube */
     uint32_t* cell_entered; /* the episode that last entered each archive cell */
+    int* ep_cells;        /* cells entered this episode (avoids O(CELL_MAX) scan on star) */
+    int ep_cell_count, ep_cell_cap;
     int star_known;
     float best_distance;  /* the closest he has been to the star this episode */
     float best_way;       /* the least way left he has had this episode, with progress_way */
+    int demo_idx;         /* furthest demo waypoint passed this episode (when demo_waypoint > 0) */
     float progress_earned;
     float novelty_earned;
     float ghost_earned;
@@ -548,6 +588,7 @@ struct Env {
     int trail_count, trail_capacity, trail_frames;
     int from_start;
     int last_cube;        /* the cube of the last step, for the way along; -1 after a jump in place */
+    int last_cube_tick;   /* tick when Mario entered last_cube, for frame-weighted graph edges */
     int racing;           /* this episode is held to max_ticks; with explore_ticks set, archive starts off the frontier are not */
     int clock;            /* the frames this episode's clock runs to: max_ticks, or explore_ticks */
     int start_cube;       /* the archive cube this episode began in, or -1 */
@@ -592,6 +633,19 @@ static inline int sm64_in_the_world(SM64* env) {
 static inline int sm64_face_yaw(SM64* env) {
     return n64_s16(&env->gym, env->mario + M_FACE_ANGLE + 2);
 }
+/* True camera yaw straight from gMarioState->area->camera->yaw (verified in
+ * update_mario_joystick_inputs at 0x80253A14), eliminating 1-frame lag and
+ * stale offsets after neutral stick, resets or respawns. */
+static inline int sm64_camera_yaw(SM64* env) {
+    uint32_t area = n64_u32(&env->gym, env->mario + M_AREA);
+    if (n64_is_ram(area)) {
+        uint32_t cam = n64_u32(&env->gym, area + AREA_CAMERA);
+        if (n64_is_ram(cam)) {
+            return n64_s16(&env->gym, cam + CAMERA_YAW);
+        }
+    }
+    return env->camera_offset;
+}
 static inline int sm64_level(SM64* env) { return n64_s16(&env->gym, CURR_LEVEL_NUM); }
 
 /* An angle the game's way: a signed 16-bit turn of the whole circle. */
@@ -617,23 +671,17 @@ static int sm64_star_spawning(SM64* env) {
     return (n64_s16(&env->gym, TIME_STOP_STATE) & TIME_STOP_MARIO_AND_DOORS) != 0;
 }
 
-/* --- the floor around him --------------------------------------------------------
+/* --- the floor and walls around him ----------------------------------------------
  *
- * The game's own find_floor, over the course's fixed collision: the highest
- * floor triangle under (x, z) whose surface is below y + 78 (the game's
- * allowance for a step up). Returns its height, or -HUGE_VALF where there is
- * none: off the side, where a fall goes to the death plane. Moving platforms
- * and other objects' collision are not in it.
+ * The game's own find_floor, over both the course's fixed collision
+ * (gStaticSurfacePartition) and moving objects' collision (gDynamicSurfacePartition):
+ * the highest floor triangle under (x, z) whose surface is below y + 78.
+ * Returns its height, or -HUGE_VALF where there is none.
  */
-static float sm64_floor_at(SM64* env, float x, float y, float z) {
+static float sm64_floor_in_partition(SM64* env, uint32_t partition, int cx, int cz, float x, float y, float z) {
     N64Gym* gym = &env->gym;
-    int cx = (int)((x + 8192.0f) / PARTITION_CELL_SIZE);
-    int cz = (int)((z + 8192.0f) / PARTITION_CELL_SIZE);
-    if (x <= -8192.0f || z <= -8192.0f || cx >= PARTITION_CELLS || cz >= PARTITION_CELLS) {
-        return -HUGE_VALF;
-    }
-    uint32_t head = STATIC_SURFACE_PARTITION + (uint32_t)((cz * PARTITION_CELLS + cx) * 3 * 8);
-    uint32_t node = n64_u32(gym, head); /* the floors' list; its head is a node whose `next` is the first */
+    uint32_t head = partition + (uint32_t)((cz * PARTITION_CELLS + cx) * 3 * 8) + PARTITION_FLOORS;
+    uint32_t node = n64_u32(gym, head);
     for (int guard = 0; n64_is_ram(node) && guard < 4096; guard++, node = n64_u32(gym, node)) {
         uint32_t surface = n64_u32(gym, node + 4);
         if (!n64_is_ram(surface)) {
@@ -655,6 +703,141 @@ static float sm64_floor_at(SM64* env, float x, float y, float z) {
         return height;
     }
     return -HUGE_VALF;
+}
+
+static float sm64_floor_at(SM64* env, float x, float y, float z) {
+    int cx = (int)((x + 8192.0f) / PARTITION_CELL_SIZE);
+    int cz = (int)((z + 8192.0f) / PARTITION_CELL_SIZE);
+    if (x <= -8192.0f || z <= -8192.0f || cx >= PARTITION_CELLS || cz >= PARTITION_CELLS) {
+        return -HUGE_VALF;
+    }
+    float h_static = sm64_floor_in_partition(env, STATIC_SURFACE_PARTITION, cx, cz, x, y, z);
+    float h_dynamic = sm64_floor_in_partition(env, DYNAMIC_SURFACE_PARTITION, cx, cz, x, y, z);
+    return h_dynamic > h_static ? h_dynamic : h_static;
+}
+
+/* Raycast against wall triangles in one partition cell at height y0 along (sx, sz). */
+static float sm64_wall_ray_partition(SM64* env, uint32_t partition, int cx, int cz,
+                                     float x, float y0, float z, float sx, float sz, float best) {
+    N64Gym* gym = &env->gym;
+    uint32_t head = partition + (uint32_t)((cz * PARTITION_CELLS + cx) * 3 * 8) + PARTITION_WALLS;
+    uint32_t node = n64_u32(gym, head);
+    for (int guard = 0; n64_is_ram(node) && guard < 2048; guard++, node = n64_u32(gym, node)) {
+        uint32_t surface = n64_u32(gym, node + 4);
+        if (!n64_is_ram(surface)) continue;
+        float nx = n64_f32(gym, surface + SURFACE_NORMAL);
+        float ny = n64_f32(gym, surface + SURFACE_NORMAL + 4);
+        float nz = n64_f32(gym, surface + SURFACE_NORMAL + 8);
+        float denom = nx * sx + nz * sz;
+        if (fabsf(denom) < 1e-4f) continue;
+        float offset = n64_f32(gym, surface + SURFACE_ORIGIN_OFFSET);
+        float t = -(nx * x + ny * y0 + nz * z + offset) / denom;
+        if (t <= 0.0f || t >= best) continue;
+        float hx = x + sx * t, hz = z + sz * t;
+        float y1 = n64_s16(gym, surface + SURFACE_VERTEX1 + 2);
+        float y2 = n64_s16(gym, surface + SURFACE_VERTEX1 + 8);
+        float y3 = n64_s16(gym, surface + SURFACE_VERTEX1 + 14);
+        float miny = fminf(y1, fminf(y2, y3)), maxy = fmaxf(y1, fmaxf(y2, y3));
+        if (y0 < miny - 2.0f || y0 > maxy + 2.0f) continue;
+        float x1 = n64_s16(gym, surface + SURFACE_VERTEX1), z1 = n64_s16(gym, surface + SURFACE_VERTEX1 + 4);
+        float x2 = n64_s16(gym, surface + SURFACE_VERTEX1 + 6), z2 = n64_s16(gym, surface + SURFACE_VERTEX1 + 10);
+        float x3 = n64_s16(gym, surface + SURFACE_VERTEX1 + 12), z3 = n64_s16(gym, surface + SURFACE_VERTEX1 + 16);
+        /* Project onto (z, y) when |nx| > |nz| else (x, y) for point-in-triangle test */
+        float u, u1, u2, u3;
+        if (fabsf(nx) > fabsf(nz)) {
+            u = hz; u1 = z1; u2 = z2; u3 = z3;
+        } else {
+            u = hx; u1 = x1; u2 = x2; u3 = x3;
+        }
+        float c1 = (u2 - u1) * (y0 - y1) - (y2 - y1) * (u - u1);
+        float c2 = (u3 - u2) * (y0 - y2) - (y3 - y2) * (u - u2);
+        float c3 = (u1 - u3) * (y0 - y3) - (y1 - y3) * (u - u3);
+        if ((c1 >= -1.0f && c2 >= -1.0f && c3 >= -1.0f) || (c1 <= 1.0f && c2 <= 1.0f && c3 <= 1.0f)) {
+            best = t;
+        }
+    }
+    return best;
+}
+
+static void sm64_write_wall_probes(SM64* env, float* out) {
+    float x = sm64_pos(env, 0), y0 = sm64_pos(env, 1) + 50.0f, z = sm64_pos(env, 2);
+    int yaw = sm64_face_yaw(env);
+    int cx0 = (int)((x + 8192.0f) / PARTITION_CELL_SIZE);
+    int cz0 = (int)((z + 8192.0f) / PARTITION_CELL_SIZE);
+    for (int d = 0; d < WALL_PROBES; d++) {
+        float angle = sm64_radians(yaw + d * (65536 / WALL_PROBES));
+        float sx = sinf(angle), sz = cosf(angle);
+        float best = WALL_PROBE_REACH;
+        if (cx0 >= 0 && cz0 >= 0 && cx0 < PARTITION_CELLS && cz0 < PARTITION_CELLS) {
+            best = sm64_wall_ray_partition(env, STATIC_SURFACE_PARTITION, cx0, cz0, x, y0, z, sx, sz, best);
+            best = sm64_wall_ray_partition(env, DYNAMIC_SURFACE_PARTITION, cx0, cz0, x, y0, z, sx, sz, best);
+        }
+        int cx1 = (int)((x + sx * WALL_PROBE_REACH + 8192.0f) / PARTITION_CELL_SIZE);
+        int cz1 = (int)((z + sz * WALL_PROBE_REACH + 8192.0f) / PARTITION_CELL_SIZE);
+        if ((cx1 != cx0 || cz1 != cz0) && cx1 >= 0 && cz1 >= 0 && cx1 < PARTITION_CELLS && cz1 < PARTITION_CELLS) {
+            best = sm64_wall_ray_partition(env, STATIC_SURFACE_PARTITION, cx1, cz1, x, y0, z, sx, sz, best);
+            best = sm64_wall_ray_partition(env, DYNAMIC_SURFACE_PARTITION, cx1, cz1, x, y0, z, sx, sz, best);
+        }
+        out[d] = 1.0f - best / WALL_PROBE_REACH;
+    }
+}
+
+/* Nearest active interactable objects from gObjectPool, in Mario's facing frame. */
+static void sm64_write_near_objects(SM64* env, float* out) {
+    N64Gym* gym = &env->gym;
+    float mx = sm64_pos(env, 0), my = sm64_pos(env, 1), mz = sm64_pos(env, 2);
+    int yaw = sm64_face_yaw(env);
+    float s = sinf(sm64_radians(yaw)), c = cosf(sm64_radians(yaw));
+
+    float best_d2[NEAR_OBJECTS];
+    float best_dx[NEAR_OBJECTS], best_dy[NEAR_OBJECTS], best_dz[NEAR_OBJECTS];
+    uint32_t best_type[NEAR_OBJECTS];
+    for (int k = 0; k < NEAR_OBJECTS; k++) {
+        best_d2[k] = HUGE_VALF;
+        best_dx[k] = best_dy[k] = best_dz[k] = 0.0f;
+        best_type[k] = 0;
+    }
+    for (int i = 0; i < OBJECT_POOL_SIZE; i++) {
+        uint32_t obj = OBJECT_POOL + (uint32_t)i * OBJECT_SIZE;
+        if (!n64_s16(gym, obj + OBJ_ACTIVE_FLAGS)) continue;
+        uint32_t itype = n64_u32(gym, obj + OBJ_INTERACT_TYPE);
+        if (itype == 0 || (itype & INTERACT_PLAYER)) continue;
+        float dx = n64_f32(gym, obj + OBJ_POS) - mx;
+        float dy = n64_f32(gym, obj + OBJ_POS + 4) - my;
+        float dz = n64_f32(gym, obj + OBJ_POS + 8) - mz;
+        float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 >= best_d2[NEAR_OBJECTS - 1] || d2 < 1.0f) continue;
+        int pos = NEAR_OBJECTS - 1;
+        while (pos > 0 && d2 < best_d2[pos - 1]) {
+            best_d2[pos] = best_d2[pos - 1];
+            best_dx[pos] = best_dx[pos - 1];
+            best_dy[pos] = best_dy[pos - 1];
+            best_dz[pos] = best_dz[pos - 1];
+            best_type[pos] = best_type[pos - 1];
+            pos--;
+        }
+        best_d2[pos] = d2;
+        best_dx[pos] = dx;
+        best_dy[pos] = dy;
+        best_dz[pos] = dz;
+        best_type[pos] = itype;
+    }
+    for (int k = 0; k < NEAR_OBJECTS; k++) {
+        float* slot = out + k * NEAR_OBJECT_FEATURES;
+        if (best_d2[k] == HUGE_VALF) {
+            for (int j = 0; j < NEAR_OBJECT_FEATURES; j++) slot[j] = 0.0f;
+            continue;
+        }
+        float right = best_dx[k] * c - best_dz[k] * s;
+        float fwd = best_dx[k] * s + best_dz[k] * c;
+        float dist = sqrtf(best_d2[k]);
+        slot[0] = fmaxf(-2.0f, fminf(2.0f, right / 2000.0f));
+        slot[1] = fmaxf(-2.0f, fminf(2.0f, best_dy[k] / 2000.0f));
+        slot[2] = fmaxf(-2.0f, fminf(2.0f, fwd / 2000.0f));
+        slot[3] = log1pf(dist / 250.0f) / 4.0f;
+        /* Highest set bit of oInteractType, normalized to (0, 1] */
+        slot[4] = (float)(32 - __builtin_clz(best_type[k])) / 32.0f;
+    }
 }
 
 /* How far out the probes look, in units: a step, a jump, a long jump, and a
@@ -716,6 +899,17 @@ static float sm64_star_way;
 
 static uint32_t sm64_cube_visits[NOVELTY_CUBES];
 static uint32_t sm64_cubes_explored;
+static int sm64_visited_cubes[NOVELTY_CUBES];
+static int sm64_visited_count;
+static pthread_mutex_t sm64_visited_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static inline void sm64_record_visited_cube(int cube) {
+    pthread_mutex_lock(&sm64_visited_lock);
+    if (sm64_visited_count < NOVELTY_CUBES) {
+        sm64_visited_cubes[sm64_visited_count++] = cube;
+    }
+    pthread_mutex_unlock(&sm64_visited_lock);
+}
 
 /* Which cube a place is in, or -1 outside the level's space. */
 static inline int sm64_cube(const SM64* env, float x, float y, float z) {
@@ -732,23 +926,12 @@ static inline int sm64_cube(const SM64* env, float x, float y, float z) {
 /* --- the archive (Go-Explore) ------------------------------------------------
  *
  * For every cell, the shortest run of pad inputs from the savestate that has
- * reached it. One archive for the process, like the visit counts, behind a
- * lock: the games reset and step in parallel. A run longer than
- * go_explore_frames episodes' worth of frames is not kept, so no reset replays
- * more than that: 2700 frames with 900-frame episodes and the default 3.
+ * reached it (`sm64_archive`), plus separately the shortest run into that cell
+ * from an episode that actually took the star (`sm64_star_archive`), so a fast
+ * suicidal entry cannot overwrite a survivable way to the star.
  *
- * A cell is a cube and, with cell_speed and cell_heading set, how fast Mario
- * is going there, which way he faces, and whether he is in the air. With
- * cubes alone, two ways through the same place were one cell: the archive kept
- * whichever got there first, so every run started from it went on the way
- * that one did. On the slide, eight hours of runs all left the upper track
- * with the same jump from the same spot, because a faster approach to that
- * spot -- or the same spot taken in the air -- had nowhere to be kept. Now it
- * is a cell of its own, with its own way in, and episodes start from it.
- *
- * Cells are numbered as they are first entered, through a hash table of their
- * keys, so the archive's arrays are as long as the cells there are, not every
- * cell there could be.
+ * Cell lookup uses a write-once open-addressing hash table with acquire/release
+ * atomics so the 99.9% hit path takes no mutex.
  */
 typedef struct SM64Input {
     uint16_t buttons;
@@ -774,12 +957,24 @@ static uint32_t sm64_cell_visits[CELL_MAX]; /* episodes that have entered each c
 static float sm64_cell_distance[CELL_MAX];  /* how far from the star each cell was first entered, with its place known */
 
 static SM64Cell sm64_archive[CELL_MAX];
+static SM64Cell sm64_star_archive[CELL_MAX]; /* shortest way into cell from a star-reaching episode */
+static int sm64_cell_best_star[CELL_MAX];    /* fastest star run (total frames) that passed through this cell */
 static int sm64_archive_cells[CELL_MAX]; /* the cells that have a run, in the order they got one */
 static int sm64_archive_size;
 static pthread_mutex_t sm64_archive_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Record a cell entered in this episode so sm64_credit_star only scans cells visited
+ * this episode instead of all CELL_MAX. */
+static inline void sm64_ep_cell_push(SM64* env, int cell) {
+    if (env->ep_cell_count == env->ep_cell_cap) {
+        env->ep_cell_cap = env->ep_cell_cap ? env->ep_cell_cap * 2 : 256;
+        env->ep_cells = (int*)realloc(env->ep_cells, (size_t)env->ep_cell_cap * sizeof(int));
+    }
+    env->ep_cells[env->ep_cell_count++] = cell;
+}
+
 /* The cell Mario is in now, numbering it if it is new, or -1 outside the
- * level's space or once CELL_MAX cells are numbered. */
+ * level's space or once CELL_MAX cells are numbered. Lock-free on hit. */
 static int sm64_cell(SM64* env, int cube) {
     if (cube < 0) {
         return -1;
@@ -793,22 +988,42 @@ static int sm64_cell(SM64* env, int cube) {
     if (env->cell_heading > 1) {
         key |= (uint64_t)((((unsigned)sm64_face_yaw(env) & 0xFFFF) * (unsigned)env->cell_heading) >> 16) << 25;
     }
+    /* For 100-coin stars (star 7), distinguish coarse coin progress so 0 coins and 80 coins don't collide. */
+    if (env->goal.star == 7) {
+        int coins = n64_s16(&env->gym, env->mario + M_NUM_COINS);
+        int cb = coins > 0 ? (coins / 5) : 0;
+        if (cb > 15) cb = 15;
+        key |= (uint64_t)cb << 33;
+    }
+    uint64_t want = key + 1;
+    uint64_t start_slot = (key * 0x9E3779B97F4A7C15ull) >> 43; /* 21 bits */
+
+    /* Lock-free fast path: keys are write-once with release/acquire ordering. */
+    for (uint64_t slot = start_slot;; slot = (slot + 1) & (CELL_SLOTS - 1)) {
+        uint64_t seen = __atomic_load_n(&sm64_cell_keys[slot], __ATOMIC_ACQUIRE);
+        if (seen == want) {
+            return sm64_cell_ids[slot];
+        }
+        if (seen == 0) {
+            break;
+        }
+    }
+
     float distance = env->star_known ? sm64_star_distance(env) : 0.0f;
-    uint64_t slot = (key * 0x9E3779B97F4A7C15ull) >> 43; /* 21 bits */
     int id = -1;
     pthread_mutex_lock(&sm64_archive_lock);
-    for (;; slot = (slot + 1) & (CELL_SLOTS - 1)) {
-        if (sm64_cell_keys[slot] == key + 1) {
+    for (uint64_t slot = start_slot;; slot = (slot + 1) & (CELL_SLOTS - 1)) {
+        if (sm64_cell_keys[slot] == want) {
             id = sm64_cell_ids[slot];
             break;
         }
         if (sm64_cell_keys[slot] == 0) {
             if (sm64_cell_count < CELL_MAX) {
                 id = sm64_cell_count++;
-                sm64_cell_keys[slot] = key + 1;
-                sm64_cell_ids[slot] = id;
                 sm64_cell_cube[id] = cube;
                 sm64_cell_distance[id] = distance;
+                sm64_cell_ids[slot] = id;
+                __atomic_store_n(&sm64_cell_keys[slot], want, __ATOMIC_RELEASE);
             }
             break;
         }
@@ -839,8 +1054,9 @@ static void sm64_mark(SM64* env, uint32_t episode) {
     }
     env->entered[cube] = episode;
     int cell = sm64_cell(env, cube);
-    if (cell >= 0) {
+    if (cell >= 0 && env->cell_entered[cell] != episode) {
         env->cell_entered[cell] = episode;
+        sm64_ep_cell_push(env, cell);
     }
 }
 
@@ -858,16 +1074,9 @@ static void sm64_replay_trail(SM64* env) {
             fprintf(stderr, "sm64: the game stopped while replaying a way further on: %s\n", env->gym.error);
             exit(1);
         }
-        /* Keep up with the camera, as a step does: otherwise the policy's first
-         * stick after the replay is aimed off by wherever the camera had turned. */
-        env->had_stick = input->stick_x != 0.0f || input->stick_y != 0.0f;
-        if (env->had_stick) {
-            float angle = atan2f(input->stick_x, -input->stick_y) * (65536.0f / (2.0f * (float)M_PI));
-            env->last_stick_angle = (int)lroundf(angle) & 0xFFFF;
-            sm64_watch_camera(env);
-        }
         sm64_mark(env, env->episode + 1);
     }
+    env->camera_offset = sm64_camera_yaw(env);
     n64gym_draw(&env->gym, N64B_GYM_DRAW_LAST_FRAME);
 }
 
@@ -894,65 +1103,117 @@ static void sm64_archive_offer(SM64* env, int cell) {
 }
 
 /* Which cells have been on the way to the star, and how many episodes have
- * started from each. Rarity alone was not enough: after 8M steps of starting
- * from the cubes fewest episodes had entered -- far corners of the moat and the
- * lake, mostly, when the goal was the castle door -- the door opened once in a
- * thousand, from either kind of start. So once an episode has taken the star,
- * every cell it passed through, the replayed part included, is credited, and a
- * go_explore_star share of archive starts are drawn from those cells, least
- * started-from first: all the way along some path to the star, from near the
- * start to the step before it. */
+ * started from each. */
 static uint32_t sm64_cell_stars[CELL_MAX];
 static uint32_t sm64_cell_starts[CELL_MAX];
 static int sm64_star_cells[CELL_MAX];
 static int sm64_star_cell_count;
-/* For each cube, the fewest frames from the savestate any way into it has
- * taken that went on to the star, 0 for none: the ghost (below). */
+static int sm64_best_star_seen = INT_MAX;
+/* For each cube: `ghost_star` is the fastest frame count from a star-reaching run,
+ * and `ghost` is the active threshold paid in sm64_ghost (periodically relaxed back
+ * to `ghost_star` so a suicidal shortcut cannot permanently lock out faster runs). */
 static int sm64_cube_ghost[NOVELTY_CUBES];
+static int sm64_cube_ghost_star[NOVELTY_CUBES];
 
-/* Draw a cell from a list, each weighted 1 / sqrt(1 + its count). Call with the lock held. */
+#define DRAW_TOURNAMENT 128
+
+/* Draw a cell from a list, each weighted 1 / sqrt(1 + its count).
+ * For large archives (> 256 cells), uses tournament importance sampling of
+ * DRAW_TOURNAMENT random candidates so selection stays O(1) under the lock. */
 static int sm64_draw(SM64* env, const int* cells, int count, const uint32_t* counts) {
+    if (count <= 0) {
+        return -1;
+    }
+    if (count <= 256) {
+        double total = 0.0;
+        for (int k = 0; k < count; k++) {
+            total += 1.0 / sqrt(1.0 + (double)counts[cells[k]]);
+        }
+        double pick = total * ((double)rand_r(&env->seed) / ((double)RAND_MAX + 1.0));
+        for (int k = 0; k < count; k++) {
+            pick -= 1.0 / sqrt(1.0 + (double)counts[cells[k]]);
+            if (pick < 0.0) {
+                return cells[k];
+            }
+        }
+        return cells[count - 1];
+    }
+    int sample[DRAW_TOURNAMENT];
+    double weights[DRAW_TOURNAMENT];
     double total = 0.0;
-    for (int k = 0; k < count; k++) {
-        total += 1.0 / sqrt(1.0 + (double)counts[cells[k]]);
+    for (int i = 0; i < DRAW_TOURNAMENT; i++) {
+        int c = cells[(int)(rand_r(&env->seed) % (unsigned)count)];
+        sample[i] = c;
+        weights[i] = 1.0 / sqrt(1.0 + (double)counts[c]);
+        total += weights[i];
     }
     double pick = total * ((double)rand_r(&env->seed) / ((double)RAND_MAX + 1.0));
-    for (int k = 0; k < count; k++) {
-        pick -= 1.0 / sqrt(1.0 + (double)counts[cells[k]]);
+    for (int i = 0; i < DRAW_TOURNAMENT; i++) {
+        pick -= weights[i];
         if (pick < 0.0) {
-            return cells[k];
+            return sample[i];
         }
     }
-    return cells[count - 1];
+    return sample[DRAW_TOURNAMENT - 1];
+}
+
+/* Draw a star-route cell, favoring cells belonging to routes near the fastest
+ * star found so far (with a 5% diversity floor so alternative lines stay alive). */
+static int sm64_draw_star(SM64* env) {
+    int count = sm64_star_cell_count;
+    if (count <= 0) {
+        return -1;
+    }
+    int best = sm64_best_star_seen;
+    int n = count <= DRAW_TOURNAMENT ? count : DRAW_TOURNAMENT;
+    int sample[DRAW_TOURNAMENT];
+    double weights[DRAW_TOURNAMENT];
+    double total = 0.0;
+    for (int i = 0; i < n; i++) {
+        int c = count <= DRAW_TOURNAMENT ? sm64_star_cells[i]
+                                         : sm64_star_cells[(int)(rand_r(&env->seed) % (unsigned)count)];
+        sample[i] = c;
+        double quality = 1.0;
+        if (best < INT_MAX && sm64_cell_best_star[c] > 0) {
+            double lag = (double)(sm64_cell_best_star[c] - best);
+            if (lag < 0.0) lag = 0.0;
+            quality = 0.05 + 0.95 * exp(-lag / 60.0);
+        }
+        weights[i] = quality / sqrt(1.0 + (double)sm64_cell_starts[c]);
+        total += weights[i];
+    }
+    double pick = total * ((double)rand_r(&env->seed) / ((double)RAND_MAX + 1.0));
+    for (int i = 0; i < n; i++) {
+        pick -= weights[i];
+        if (pick < 0.0) {
+            return sample[i];
+        }
+    }
+    return sample[n - 1];
 }
 
 /* --- the way along ------------------------------------------------------------
  *
- * How far a place is from the star along the ways episodes have gone, not as
- * the crow flies. Every step from one cube into a neighbouring one is kept, as
- * a bit for that neighbour; from the cube nearest the star any episode has
- * been, the shortest way back through those steps gives every cube that leads
- * there its way left. A cube nothing has gone on from toward it has none.
- *
- * As the crow flies is wrong on any course that winds. On the slide, the 674
- * run gets no nearer the star from frame 240 to 450: the lower track runs away
- * from it, and the 6,000-unit drop onto it changes the distance by nothing.
- * Ranked by straight distance, every place on the lower track was behind the
- * upper one, and the frontier never went there.
- *
- * The steps are between cubes a step apart in all three directions -- a step
- * is frameskip frames, under 250 units on the slide -- and a respawn or a fall
- * out of the world is not a step. Recomputed every WAY_EVERY starts from the
- * archive, under the archive's lock. */
+ * Frame-weighted shortest path along observed cube transitions: every transition
+ * between neighbouring cubes records the minimum frames observed, so Dijkstra
+ * backwards from the cube nearest the star gives estimated frames remaining
+ * rather than Euclidean distance (which over-penalized fast vertical drops).
+ * Iterates only over visited cubes (`sm64_visited_cubes`) instead of scanning
+ * all 287K cubes, and caches the best frontier cells for O(1) draws. */
 #define WAY_EVERY 256
 #define WAY_HEAP (1 << 20)
+#define PACE_SLACK 0.15f
+#define NEAR_MOST 4096
 static uint32_t sm64_cube_steps[NOVELTY_CUBES]; /* bit n: an episode has stepped from here to neighbour n */
-static float sm64_cube_way[NOVELTY_CUBES];      /* the way left to the star along steps taken, HUGE_VALF for none */
-static float sm64_way_start;                    /* the way left from the start, or the longest there is without one */
+static uint8_t sm64_cube_edge_frames[NOVELTY_CUBES][27]; /* min frames observed for edge n (1..255), 0 = none */
+static float sm64_cube_way[NOVELTY_CUBES];      /* estimated frames remaining to the star, HUGE_VALF for none */
+static float sm64_way_start;                    /* way left from the start cube, or longest finite way */
 static int sm64_start_cube = -1;                /* the cube the savestate puts Mario in */
-static float sm64_way_reach;                    /* the least way left of any cell the archive reaches inside max_ticks */
-static float sm64_way_pace;                     /* the best pace of any cell, by the way left */
+static float sm64_way_reach;                    /* least way left of any cell reached inside max_ticks */
+static float sm64_way_pace;                     /* best pace of any cell */
 static int sm64_way_updates;
+static int sm64_frontier_cells[NEAR_MOST];      /* cached frontier cells within PACE_SLACK of best */
+static int sm64_frontier_count;
 
 static inline int sm64_neighbour(int from, int to, int* n) {
     int fi = from % NOVELTY_MAX_XZ, fk = (from / NOVELTY_MAX_XZ) % NOVELTY_MAX_XZ, fj = from / (NOVELTY_MAX_XZ * NOVELTY_MAX_XZ);
@@ -965,10 +1226,18 @@ static inline int sm64_neighbour(int from, int to, int* n) {
     return 1;
 }
 
-/* An episode has gone from cube `from` straight into cube `to`. */
-static void sm64_step_taken(int from, int to) {
+/* An episode has gone from cube `from` into neighbouring cube `to` in `frames`. */
+static void sm64_step_taken(int from, int to, int frames) {
     int n;
-    if (from >= 0 && to >= 0 && from != to && sm64_neighbour(from, to, &n) && !(sm64_cube_steps[from] & (1u << n))) {
+    if (from < 0 || to < 0 || from == to || !sm64_neighbour(from, to, &n)) {
+        return;
+    }
+    int f = frames < 1 ? 1 : frames > 255 ? 255 : frames;
+    uint8_t cur = sm64_cube_edge_frames[from][n];
+    if (cur == 0 || f < (int)cur) {
+        sm64_cube_edge_frames[from][n] = (uint8_t)f;
+    }
+    if (!(sm64_cube_steps[from] & (1u << n))) {
         __sync_fetch_and_or(&sm64_cube_steps[from], 1u << n);
     }
 }
@@ -982,31 +1251,32 @@ static void sm64_cube_centre(const SM64* env, int cube, float* x, float* y, floa
 
 static float sm64_pace(const SM64* env, int cell);
 
-/* Work out the way left for every cube, from scratch. Call with the lock held. */
+/* Work out the frame-weighted way left for every visited cube and refresh the
+ * cached frontier list. Call with sm64_archive_lock held. */
 static void sm64_way_update(SM64* env) {
     static float heap_key[WAY_HEAP];
     static int heap_cube[WAY_HEAP];
-    float side = fmaxf(env->novelty_cell, NOVELTY_MIN_CELL);
+    int n_visited = sm64_visited_count;
     int target = -1;
-    float target_way = HUGE_VALF;
-    for (int c = 0; c < NOVELTY_CUBES; c++) {
+    float target_dist = HUGE_VALF;
+    for (int i = 0; i < n_visited; i++) {
+        int c = sm64_visited_cubes[i];
         sm64_cube_way[c] = HUGE_VALF;
-        if (sm64_cube_visits[c] > 0) {
-            float x, y, z;
-            sm64_cube_centre(env, c, &x, &y, &z);
-            float d = sqrtf((x - env->star_x) * (x - env->star_x) + (y - env->star_y) * (y - env->star_y) +
-                            (z - env->star_z) * (z - env->star_z));
-            if (d < target_way) {
-                target_way = d;
-                target = c;
-            }
+        float x, y, z;
+        sm64_cube_centre(env, c, &x, &y, &z);
+        float d = sqrtf((x - env->star_x) * (x - env->star_x) + (y - env->star_y) * (y - env->star_y) +
+                        (z - env->star_z) * (z - env->star_z));
+        if (d < target_dist) {
+            target_dist = d;
+            target = c;
         }
     }
     if (target < 0) {
         return;
     }
-    /* Dijkstra, backwards along the steps: a cube's way left is the least, over
-     * the steps out of it, of the step's length and the way left after it. */
+    /* Remaining distance from nearest visited cube to the star, converted to
+     * approximate frames at 50 units/frame so it shares units with edge frames. */
+    float target_way = target_dist / 50.0f;
     int size = 0;
     sm64_cube_way[target] = target_way;
     heap_key[0] = target_way;
@@ -1037,7 +1307,7 @@ static void sm64_way_update(SM64* env) {
         for (int di = -1; di <= 1; di++)
         for (int dj = -1; dj <= 1; dj++)
         for (int dk = -1; dk <= 1; dk++) {
-            int pi = ci - di, pj = cj - dj, pk = ck - dk; /* the cube a step (di, dj, dk) comes from */
+            int pi = ci - di, pj = cj - dj, pk = ck - dk;
             if ((di | dj | dk) == 0 || pi < 0 || pk < 0 || pj < 0 || pi >= NOVELTY_MAX_XZ || pk >= NOVELTY_MAX_XZ ||
                 pj >= NOVELTY_MAX_Y) {
                 continue;
@@ -1047,7 +1317,9 @@ static void sm64_way_update(SM64* env) {
             if (!(sm64_cube_steps[from] & (1u << n))) {
                 continue;
             }
-            float way = key + side * sqrtf((float)(di * di + dj * dj + dk * dk));
+            uint8_t ef = sm64_cube_edge_frames[from][n];
+            float cost = ef > 0 ? (float)ef : (float)(env->frameskip > 0 ? env->frameskip : 2);
+            float way = key + cost;
             if (way < sm64_cube_way[from] && size < WAY_HEAP) {
                 sm64_cube_way[from] = way;
                 int up = size++;
@@ -1062,13 +1334,15 @@ static void sm64_way_update(SM64* env) {
         }
     }
     float longest = 0.0f;
-    for (int c = 0; c < NOVELTY_CUBES; c++) {
+    for (int i = 0; i < n_visited; i++) {
+        int c = sm64_visited_cubes[i];
         if (sm64_cube_way[c] < HUGE_VALF && sm64_cube_way[c] > longest) {
             longest = sm64_cube_way[c];
         }
     }
-    sm64_way_start = sm64_start_cube >= 0 && sm64_cube_way[sm64_start_cube] < HUGE_VALF ? sm64_cube_way[sm64_start_cube]
-                                                                                         : fmaxf(longest, sm64_star_way);
+    sm64_way_start = sm64_start_cube >= 0 && sm64_cube_way[sm64_start_cube] < HUGE_VALF
+                         ? sm64_cube_way[sm64_start_cube]
+                         : fmaxf(longest, (float)(env->max_ticks > 0 ? env->max_ticks : 1));
     sm64_way_reach = HUGE_VALF;
     sm64_way_pace = HUGE_VALF;
     for (int k = 0; k < sm64_archive_size; k++) {
@@ -1079,17 +1353,48 @@ static void sm64_way_update(SM64* env) {
         }
         sm64_way_pace = fminf(sm64_way_pace, sm64_pace(env, cell));
     }
+    /* Refresh cached frontier list (reservoir-sampled if > NEAR_MOST so newer
+     * frontier cells are never crowded out by old insertion-order cells). */
+    sm64_frontier_count = 0;
+    if (sm64_way_pace < HUGE_VALF) {
+        int seen = 0;
+        for (int k = 0; k < sm64_archive_size; k++) {
+            int cell = sm64_archive_cells[k];
+            if (sm64_pace(env, cell) <= sm64_way_pace + PACE_SLACK) {
+                if (sm64_frontier_count < NEAR_MOST) {
+                    sm64_frontier_cells[sm64_frontier_count++] = cell;
+                } else {
+                    int r = (int)(rand_r(&env->seed) % (unsigned)(seen + 1));
+                    if (r < NEAR_MOST) {
+                        sm64_frontier_cells[r] = cell;
+                    }
+                }
+                seen++;
+            }
+        }
+    }
+    /* Periodically relax cube ghost thresholds back to star-verified values so a
+     * fast suicidal entry cannot permanently lock out real faster routes. */
+    if ((sm64_way_updates & 3) == 3) {
+        for (int i = 0; i < n_visited; i++) {
+            int c = sm64_visited_cubes[i];
+            if (sm64_cube_ghost_star[c] > 0) {
+                sm64_cube_ghost[c] = sm64_cube_ghost_star[c];
+            }
+        }
+    }
     sm64_way_updates++;
     if (getenv("SM64_TRACE_WAY")) {
         int finite = 0, stepped = 0;
-        for (int c = 0; c < NOVELTY_CUBES; c++) {
+        for (int i = 0; i < n_visited; i++) {
+            int c = sm64_visited_cubes[i];
             finite += sm64_cube_way[c] < HUGE_VALF;
             stepped += sm64_cube_steps[c] != 0;
         }
         float x, y, z;
         sm64_cube_centre(env, target, &x, &y, &z);
-        fprintf(stderr, "way: target %d (%.0f %.0f %.0f) %.0f from the star, visits %u, steps out %08x; %d cubes with a way, %d stepped from, longest %.0f\n",
-                target, x, y, z, target_way, sm64_cube_visits[target], sm64_cube_steps[target], finite, stepped, longest);
+        fprintf(stderr, "way: target %d (%.0f %.0f %.0f) %.0f units (%.0f fr) from star; %d/%d cubes finite/stepped, %d frontier, longest %.0f fr\n",
+                target, x, y, z, target_dist, target_way, finite, stepped, sm64_frontier_count, longest);
     }
 }
 
@@ -1099,23 +1404,6 @@ static float sm64_way_here(SM64* env) {
     return cube >= 0 ? sm64_cube_way[cube] : HUGE_VALF;
 }
 
-/* The frontier, for a star whose place is known: a cell drawn from the ones
- * most on pace for the star, least started-from first. With cells as fine as
- * speed and heading make them, drawing by rarity alone is drawing nearly evenly
- * over everywhere any episode has been: the first slide run with them spent
- * twenty minutes in 4,800 cubes of the course, its closest approaches getting
- * further away, and never found the star.
- *
- * On pace is how early the archive's way got there plus how far it still is,
- * each as a share: of the clock, and of the way from the start to the star. A
- * cell at 1 or under is one a run could go on from to the star at the
- * straight-line pace the clock asks for. Nearest alone was the frontier before,
- * and the hour on the slide that used it got within 350 units of the star, a
- * thousand frames in: near, and far too late for a star that wants 21 seconds.
- * The draw is from the cells within PACE_SLACK of the best. Call with the lock
- * held. */
-#define PACE_SLACK 0.15f
-#define NEAR_MOST 4096
 static float sm64_pace(const SM64* env, int cell) {
     float left = sm64_cell_distance[cell] / sm64_star_way;
     if (env->frontier_way) {
@@ -1128,38 +1416,97 @@ static float sm64_pace(const SM64* env, int cell) {
 }
 
 static int sm64_draw_near(SM64* env) {
-    if (env->frontier_way && sm64_way_updates == 0) {
+    if (sm64_way_updates == 0) {
         sm64_way_update(env);
     }
-    float best = HUGE_VALF;
-    for (int k = 0; k < sm64_archive_size; k++) {
-        best = fminf(best, sm64_pace(env, sm64_archive_cells[k]));
+    if (sm64_frontier_count <= 0) {
+        /* Fallback when no archive cell yet has a finite way (avoids OOB near[-1]). */
+        return sm64_draw(env, sm64_archive_cells, sm64_archive_size, sm64_cell_visits);
     }
-    static int near[NEAR_MOST];
-    int count = 0;
-    for (int k = 0; k < sm64_archive_size && count < NEAR_MOST; k++) {
-        int cell = sm64_archive_cells[k];
-        if (best < HUGE_VALF && sm64_pace(env, cell) <= best + PACE_SLACK) {
-            near[count++] = cell;
-        }
-    }
-    return sm64_draw(env, near, count, sm64_cell_starts);
+    return sm64_draw(env, sm64_frontier_cells, sm64_frontier_count, sm64_cell_starts);
 }
 
-/* The episode has taken the star: credit every cell it was in. */
+/* --- hot archive savestate cache ---------------------------------------------
+ *
+ * Caching savestates for the hottest archive starts (star_cells + frontier) in
+ * /tmp/sm64-cache-<pid>/ avoids lockstep 750-1800 frame replays on every reset.
+ * Each cached slot also stores the trail's cells so sm64_credit_star behaves
+ * identically to a full replay. */
+#define ARCHIVE_CACHE_MAX 512
+typedef struct {
+    uint32_t hash;
+    int frames;
+    uint64_t last_used;
+    char path[256];
+    int* cells;
+    int cell_count;
+} SM64CacheSlot;
+
+static SM64CacheSlot sm64_cache[ARCHIVE_CACHE_MAX];
+static int sm64_cache_count;
+static uint64_t sm64_cache_clock;
+static char sm64_cache_dir[128];
+static int sm64_cache_atexit_set;
+
+static uint32_t sm64_inputs_hash(const SM64Input* inputs, int count);
+
+static void sm64_cache_cleanup(void) {
+    if (sm64_cache_dir[0] == '\0') return;
+    for (int i = 0; i < sm64_cache_count; i++) {
+        if (sm64_cache[i].path[0] != '\0') {
+            remove(sm64_cache[i].path);
+        }
+    }
+    rmdir(sm64_cache_dir);
+}
+
+static void sm64_cache_ensure_dir(void) {
+    if (sm64_cache_dir[0] != '\0') return;
+    snprintf(sm64_cache_dir, sizeof(sm64_cache_dir), "/tmp/sm64-cache-%d", (int)getpid());
+    mkdir(sm64_cache_dir, 0755);
+    if (!sm64_cache_atexit_set) {
+        sm64_cache_atexit_set = 1;
+        atexit(sm64_cache_cleanup);
+    }
+}
+
+/* The episode has taken the star: credit every cell it passed through (O(ep_cells),
+ * not O(CELL_MAX)), record fastest star quality, and keep star-verified routes. */
 static void sm64_credit_star(SM64* env) {
     sm64_mark(env, env->episode);
-    int count = sm64_cell_count;
+    int run_frames = env->trail_frames;
     pthread_mutex_lock(&sm64_archive_lock);
-    for (int cell = 0; cell < count; cell++) {
+    if (run_frames > 0 && run_frames < sm64_best_star_seen) {
+        sm64_best_star_seen = run_frames;
+    }
+    for (int i = 0; i < env->ep_cell_count; i++) {
+        int cell = env->ep_cells[i];
         const SM64Cell* kept = &sm64_archive[cell];
-        if (env->cell_entered[cell] != env->episode || kept->inputs == NULL) {
+        if (kept->inputs == NULL) {
             continue;
         }
         if (sm64_cell_stars[cell]++ == 0) {
             sm64_star_cells[sm64_star_cell_count++] = cell;
         }
-        int* ghost = &sm64_cube_ghost[sm64_cell_cube[cell]];
+        if (sm64_cell_best_star[cell] == 0 || run_frames < sm64_cell_best_star[cell]) {
+            sm64_cell_best_star[cell] = run_frames;
+            /* Snapshot the current archive entry for this cell as star-verified. */
+            SM64Cell* verified = &sm64_star_archive[cell];
+            if (verified->inputs == NULL || kept->frames < verified->frames) {
+                SM64Input* copy = (SM64Input*)malloc((size_t)kept->count * sizeof(SM64Input));
+                memcpy(copy, kept->inputs, (size_t)kept->count * sizeof(SM64Input));
+                free(verified->inputs);
+                verified->inputs = copy;
+                verified->count = kept->count;
+                verified->frames = kept->frames;
+            }
+        }
+        int cube = sm64_cell_cube[cell];
+        int* gstar = &sm64_cube_ghost_star[cube];
+        if (*gstar == 0 || kept->frames < *gstar) {
+            *gstar = kept->frames;
+        }
+        int* ghost = &sm64_cube_ghost[cube];
         if (*ghost == 0 || kept->frames < *ghost) {
             *ghost = kept->frames;
         }
@@ -1168,26 +1515,24 @@ static void sm64_credit_star(SM64* env) {
 }
 
 /* Start from a cell in the archive: copy its run onto this episode's trail and
- * replay it. The game is left where that run left it. Returns the cell, or -1
- * if the archive is empty. */
+ * load from hot savestate cache if present, else replay it (and cache if hot). */
 static int sm64_archive_start(SM64* env) {
     pthread_mutex_lock(&sm64_archive_lock);
     if (sm64_archive_size == 0) {
         pthread_mutex_unlock(&sm64_archive_lock);
         return -1;
     }
-    /* With explore_ticks set, only the frontier races: every other start from
-     * the archive explores, on a clock of its own that starts at 0, so the
-     * archive can still build its way down the course in stages. */
     env->racing = env->explore_ticks <= 0;
     static unsigned starts;
     if (env->star_known && sm64_star_way > 0.0f && starts++ % WAY_EVERY == 0) {
         sm64_way_update(env);
     }
     int cell;
+    int from_star = 0;
     if (sm64_star_cell_count > 0 &&
         (double)rand_r(&env->seed) / ((double)RAND_MAX + 1.0) < env->go_explore_star) {
-        cell = sm64_draw(env, sm64_star_cells, sm64_star_cell_count, sm64_cell_starts);
+        cell = sm64_draw_star(env);
+        from_star = 1;
     } else if (env->star_known && sm64_star_way > 0.0f &&
                (double)rand_r(&env->seed) / ((double)RAND_MAX + 1.0) < env->go_explore_near) {
         cell = sm64_draw_near(env);
@@ -1195,40 +1540,116 @@ static int sm64_archive_start(SM64* env) {
     } else {
         cell = sm64_draw(env, sm64_archive_cells, sm64_archive_size, sm64_cell_visits);
     }
-    sm64_cell_starts[cell]++;
-    const SM64Cell* kept = &sm64_archive[cell];
+    if (cell < 0) {
+        pthread_mutex_unlock(&sm64_archive_lock);
+        return -1;
+    }
+    uint32_t cell_starts = ++sm64_cell_starts[cell];
+    /* Prefer star-verified route when drawing from star_cells so dead-end shortcuts never block it. */
+    const SM64Cell* kept = (from_star && sm64_star_archive[cell].inputs != NULL)
+                               ? &sm64_star_archive[cell]
+                               : &sm64_archive[cell];
     env->trail_count = 0;
     env->trail_frames = 0;
     for (int k = 0; k < kept->count; k++) {
         const SM64Input* input = &kept->inputs[k];
         sm64_trail_push(env, input->buttons, input->frames, input->stick_x, input->stick_y);
     }
+
+    int cache_limit = env->archive_cache > ARCHIVE_CACHE_MAX ? ARCHIVE_CACHE_MAX : env->archive_cache;
+    uint32_t hash = 0;
+    char cached_path[256] = {0};
+    int* cached_cells = NULL;
+    int cached_cell_count = 0;
+    if (cache_limit > 0 && env->trail_frames >= 60) {
+        hash = sm64_inputs_hash(env->trail, env->trail_count);
+        for (int i = 0; i < sm64_cache_count; i++) {
+            if (sm64_cache[i].hash == hash && sm64_cache[i].frames == env->trail_frames) {
+                sm64_cache[i].last_used = ++sm64_cache_clock;
+                snprintf(cached_path, sizeof(cached_path), "%s", sm64_cache[i].path);
+                if (sm64_cache[i].cell_count > 0) {
+                    cached_cell_count = sm64_cache[i].cell_count;
+                    cached_cells = (int*)malloc((size_t)cached_cell_count * sizeof(int));
+                    memcpy(cached_cells, sm64_cache[i].cells, (size_t)cached_cell_count * sizeof(int));
+                }
+                break;
+            }
+        }
+    }
     pthread_mutex_unlock(&sm64_archive_lock);
+
+    if (cached_path[0] != '\0' && n64gym_load_state(&env->gym, cached_path)) {
+        env->mario = n64_u32(&env->gym, MARIO_STATE_PTR);
+        env->camera_offset = sm64_camera_yaw(env);
+        env->had_stick = 0;
+        uint32_t next_ep = env->episode + 1;
+        for (int i = 0; i < cached_cell_count; i++) {
+            int c = cached_cells[i];
+            if (c >= 0 && c < CELL_MAX && env->cell_entered[c] != next_ep) {
+                env->cell_entered[c] = next_ep;
+                env->entered[sm64_cell_cube[c]] = next_ep;
+                sm64_ep_cell_push(env, c);
+            }
+        }
+        free(cached_cells);
+        n64gym_draw(&env->gym, N64B_GYM_DRAW_LAST_FRAME);
+        return cell;
+    }
+    free(cached_cells);
+
     sm64_replay_trail(env);
+
+    /* Save hot states (started >= 2 times, >= 60 frames) into the bounded LRU cache. */
+    if (cache_limit > 0 && env->trail_frames >= 60 && cell_starts >= 2) {
+        sm64_cache_ensure_dir();
+        char final_path[256], tmp_path[300];
+        snprintf(final_path, sizeof(final_path), "%s/%08x-%05d.state", sm64_cache_dir, hash, env->trail_frames);
+        snprintf(tmp_path, sizeof(tmp_path), "%s.%d", final_path, (int)env->rng);
+        if (n64gym_save_state(&env->gym, tmp_path) && rename(tmp_path, final_path) == 0) {
+            pthread_mutex_lock(&sm64_archive_lock);
+            int slot = -1;
+            for (int i = 0; i < sm64_cache_count; i++) {
+                if (sm64_cache[i].hash == hash && sm64_cache[i].frames == env->trail_frames) {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot < 0) {
+                if (sm64_cache_count < cache_limit) {
+                    slot = sm64_cache_count++;
+                } else {
+                    slot = 0;
+                    for (int i = 1; i < sm64_cache_count; i++) {
+                        if (sm64_cache[i].last_used < sm64_cache[slot].last_used) {
+                            slot = i;
+                        }
+                    }
+                    if (sm64_cache[slot].path[0] != '\0' && strcmp(sm64_cache[slot].path, final_path) != 0) {
+                        remove(sm64_cache[slot].path);
+                    }
+                    free(sm64_cache[slot].cells);
+                }
+                sm64_cache[slot].hash = hash;
+                sm64_cache[slot].frames = env->trail_frames;
+                snprintf(sm64_cache[slot].path, sizeof(sm64_cache[slot].path), "%s", final_path);
+                sm64_cache[slot].cell_count = env->ep_cell_count;
+                if (env->ep_cell_count > 0) {
+                    sm64_cache[slot].cells = (int*)malloc((size_t)env->ep_cell_count * sizeof(int));
+                    memcpy(sm64_cache[slot].cells, env->ep_cells, (size_t)env->ep_cell_count * sizeof(int));
+                } else {
+                    sm64_cache[slot].cells = NULL;
+                }
+            }
+            sm64_cache[slot].last_used = ++sm64_cache_clock;
+            pthread_mutex_unlock(&sm64_archive_lock);
+        } else {
+            remove(tmp_path);
+        }
+    }
     return cell;
 }
 
-/* --- the ghost ------------------------------------------------------------------
- *
- * The clock pays for speed only at the star, and little: thirty frames off a
- * 770-frame star is 0.02 of reward. What a run does get faster by is the
- * archive, which keeps the shortest way into every cell -- so the fastest way
- * into a cube that went on to the star is a ghost to race, as in a racing
- * game, and beating it is paid where it happens rather than 400 frames later.
- *
- * The first time in an episode Mario enters a cube that has been on the way to
- * the star, sooner than the ghost, he is paid `ghost` a frame of the
- * difference, GHOST_MOST at most, and becomes the ghost. Doing the same again
- * pays nothing: only a faster run is ever paid, and a run fifty frames up on
- * the ghost is paid at every cube for as long as it stays ahead. The ghost is
- * per cube, whatever cell -- speed, heading -- each way was in: it is the
- * fastest way there, full stop.
- *
- * Only on the ground. A cube is 500 units high, so a jump that is going over
- * the side passes through the cubes of the track below it on the way, sooner
- * than anything that slid there; being first into a place he is about to fall
- * out of is not beating anything.
- */
+/* --- the ghost ------------------------------------------------------------------ */
 #define GHOST_MOST 0.1f
 
 static float sm64_ghost(SM64* env, int cube) {
@@ -1250,13 +1671,6 @@ static float sm64_ghost(SM64* env, int cube) {
  * episode he is in a cube, nothing after. The archive is offered every cell
  * the first time this episode he is in it. */
 static float sm64_novelty(SM64* env, float x, float y, float z) {
-    /* A place is somewhere Mario could be. Falling out of the world is not: a
-     * cube is novelty_cell units, so a fall through empty space enters a fresh
-     * one every novelty_cell units down, and novelty would be paying for the
-     * fall -- in a course whose only way to lose is going over the side, paying
-     * to lose. The archive would keep those cubes too, and few runs fall down
-     * the same column, so they would be among the rarest -- which is what it
-     * draws first, restarting episodes midway through a fall. */
     if (!sm64_in_the_world(env)) {
         return 0.0f;
     }
@@ -1264,12 +1678,18 @@ static float sm64_novelty(SM64* env, float x, float y, float z) {
     if (cube < 0) {
         return 0.0f;
     }
-    sm64_step_taken(env->last_cube, cube);
-    env->last_cube = cube;
+    if (cube != env->last_cube) {
+        int elapsed = env->tick - env->last_cube_tick;
+        if (elapsed <= 0) elapsed = env->frameskip > 0 ? env->frameskip : 2;
+        sm64_step_taken(env->last_cube, cube, elapsed);
+        env->last_cube = cube;
+        env->last_cube_tick = env->tick;
+    }
     if (env->go_explore > 0.0f) {
         int cell = sm64_cell(env, cube);
         if (cell >= 0 && env->cell_entered[cell] != env->episode) {
             env->cell_entered[cell] = env->episode;
+            sm64_ep_cell_push(env, cell);
             __sync_add_and_fetch(&sm64_cell_visits[cell], 1);
             sm64_archive_offer(env, cell);
         }
@@ -1282,6 +1702,7 @@ static float sm64_novelty(SM64* env, float x, float y, float z) {
     uint32_t visits = __sync_add_and_fetch(&sm64_cube_visits[cube], 1);
     if (visits == 1) {
         __sync_add_and_fetch(&sm64_cubes_explored, 1);
+        sm64_record_visited_cube(cube);
     }
     float ghost = env->go_explore > 0.0f ? sm64_ghost(env, cube) : 0.0f;
     float bonus = env->novelty_episode + env->novelty / sqrtf((float)visits);
@@ -1292,18 +1713,8 @@ static float sm64_novelty(SM64* env, float x, float y, float z) {
 
 /* --- the controller ---------------------------------------------------------
  *
- * The stick is aimed in the world, not on the pad. The game turns a stick
- * direction into a direction to run in by adding the camera's yaw to it
- * (`intendedYaw = atan2s(-stickY, stickX) + camera->yaw`), so a policy that
- * pushed the stick "up" would run wherever the camera happened to be pointing
- * and would have to learn the camera as well as the game.
- *
- * So an action names a direction relative to the way Mario is facing, and the
- * offset between that and the stick is measured rather than looked up: whatever
- * angle we asked for last frame, the game wrote down what it understood by it
- * in `intendedYaw`, and the difference between the two is the camera. It costs
- * one frame of lag on a camera that takes a second to swing, and it needs no
- * address for the camera at all.
+ * The stick is aimed in Mario's facing frame using the game's true camera yaw
+ * read straight from gMarioState->area->camera->yaw (zero lag, exact on frame 0).
  */
 static void sm64_aim(SM64* env, int direction, float* stick_x, float* stick_y) {
     if (direction <= 0) {
@@ -1312,29 +1723,19 @@ static void sm64_aim(SM64* env, int direction, float* stick_x, float* stick_y) {
         env->had_stick = 0;
         return;
     }
+    int cam = sm64_camera_yaw(env);
+    env->camera_offset = cam;
     int wanted = sm64_face_yaw(env) + (direction - 1) * (65536 / STICK_DIRECTIONS);
-    int angle = (wanted - env->camera_offset) & 0xFFFF;
+    int angle = (wanted - cam) & 0xFFFF;
     env->last_stick_angle = angle;
     env->had_stick = 1;
-    /* The game reads the stick as atan2s(-stickY, stickX): an angle whose sine is
-     * x and whose cosine is minus y. Sending cos for y hands it the mirror image
-     * of the angle, and a mirror is not an offset -- the measured "camera" then
-     * follows Mario's facing instead, "ahead" freezes the stick wherever it was,
-     * and every other direction thrashes it. */
     *stick_x = sinf(sm64_radians(angle));
     *stick_y = -cosf(sm64_radians(angle));
 }
 
-/* What the game made of the stick we sent, which is the camera plus a constant. */
+/* Kept in sync with true camera yaw (fallback if camera pointer is briefly null). */
 static void sm64_watch_camera(SM64* env) {
-    if (!env->had_stick) {
-        return;
-    }
-    if (n64_f32(&env->gym, env->mario + M_INTENDED_MAG) <= 0.0f) {
-        return;
-    }
-    int intended = n64_s16(&env->gym, env->mario + M_INTENDED_YAW);
-    env->camera_offset = (int16_t)(intended - env->last_stick_angle);
+    env->camera_offset = sm64_camera_yaw(env);
 }
 
 /* --- getting there --------------------------------------------------------------
@@ -1824,6 +2225,74 @@ static void sm64_demo_load(SM64* env) {
  * A loaded start does not mark the cubes the demo passed through as this
  * episode's, as a replayed one does. That only matters with novelty or the
  * archive on, which robustifying turns off. */
+/* Dense waypoints sampled every DEMO_WAYPOINT_STEP frames along sm64_demo, used
+ * when env->demo_waypoint > 0 so robustifying gets trajectory-following feedback
+ * without needing Go-Explore on. */
+#define DEMO_WAYPOINT_STEP 30
+#define DEMO_WAYPOINT_RADIUS 400.0f
+#define DEMO_WAYPOINT_MAX 512
+typedef struct {
+    float x, y, z;
+    int frame;
+} SM64DemoPoint;
+static SM64DemoPoint sm64_demo_pts[DEMO_WAYPOINT_MAX];
+static int sm64_demo_pt_count;
+static int sm64_demo_pts_ready;
+
+static void sm64_demo_build_waypoints(SM64* env) {
+    pthread_mutex_lock(&sm64_demo_lock);
+    if (!sm64_demo_pts_ready && sm64_demo != NULL) {
+        sm64_demo_pts_ready = 1;
+        if (n64gym_load_state(&env->gym, sm64_state_path())) {
+            env->mario = n64_u32(&env->gym, MARIO_STATE_PTR);
+            n64gym_draw(&env->gym, N64B_GYM_DRAW_NOTHING);
+            int frame = 0, next_sample = DEMO_WAYPOINT_STEP;
+            sm64_demo_pt_count = 0;
+            for (int k = 0; k < sm64_demo_count && sm64_demo_pt_count < DEMO_WAYPOINT_MAX; k++) {
+                n64gym_pad(&env->gym, sm64_demo[k].buttons, sm64_demo[k].stick_x, sm64_demo[k].stick_y);
+                if (!n64gym_step(&env->gym, sm64_demo[k].frames)) break;
+                frame += sm64_demo[k].frames;
+                if (frame >= next_sample || k + 1 == sm64_demo_count) {
+                    sm64_demo_pts[sm64_demo_pt_count++] = (SM64DemoPoint){
+                        sm64_pos(env, 0), sm64_pos(env, 1), sm64_pos(env, 2), frame
+                    };
+                    next_sample = frame + DEMO_WAYPOINT_STEP;
+                }
+            }
+            n64gym_draw(&env->gym, N64B_GYM_DRAW_LAST_FRAME);
+            n64gym_load_state(&env->gym, sm64_state_path());
+            env->mario = n64_u32(&env->gym, MARIO_STATE_PTR);
+        }
+    }
+    pthread_mutex_unlock(&sm64_demo_lock);
+}
+
+static float sm64_demo_waypoint_reward(SM64* env) {
+    if (env->demo_waypoint <= 0.0f || sm64_demo_pt_count <= 0 || !sm64_in_the_world(env)) {
+        return 0.0f;
+    }
+    float x = sm64_pos(env, 0), y = sm64_pos(env, 1), z = sm64_pos(env, 2);
+    float r2 = DEMO_WAYPOINT_RADIUS * DEMO_WAYPOINT_RADIUS;
+    int best = env->demo_idx;
+    /* Look ahead up to 4 waypoints so skips/shortcuts are rewarded too without jumping across loops. */
+    int limit = env->demo_idx + 4;
+    if (limit > sm64_demo_pt_count) limit = sm64_demo_pt_count;
+    for (int k = env->demo_idx; k < limit; k++) {
+        float dx = sm64_demo_pts[k].x - x;
+        float dy = sm64_demo_pts[k].y - y;
+        float dz = sm64_demo_pts[k].z - z;
+        if (dx * dx + dy * dy + dz * dz <= r2) {
+            best = k + 1;
+        }
+    }
+    if (best <= env->demo_idx) {
+        return 0.0f;
+    }
+    float pay = env->demo_waypoint * (float)(best - env->demo_idx) / (float)sm64_demo_pt_count;
+    env->demo_idx = best;
+    return pay;
+}
+
 static void sm64_demo_go(SM64* env) {
     if (env->trail_count == 0) {
         return; /* the savestate itself, which reset has just loaded */
@@ -1833,14 +2302,8 @@ static void sm64_demo_go(SM64* env) {
     struct stat ignored;
     if (stat(path, &ignored) == 0 && n64gym_load_state(&env->gym, path)) {
         env->mario = n64_u32(&env->gym, MARIO_STATE_PTR);
-        /* The camera, as the last input of the replay would have measured it. */
-        const SM64Input* last = &env->trail[env->trail_count - 1];
-        env->had_stick = last->stick_x != 0.0f || last->stick_y != 0.0f;
-        if (env->had_stick) {
-            float angle = atan2f(last->stick_x, -last->stick_y) * (65536.0f / (2.0f * (float)M_PI));
-            env->last_stick_angle = (int)lroundf(angle) & 0xFFFF;
-            sm64_watch_camera(env);
-        }
+        env->camera_offset = sm64_camera_yaw(env);
+        env->had_stick = 0;
         n64gym_draw(&env->gym, N64B_GYM_DRAW_LAST_FRAME);
         return;
     }
@@ -1958,8 +2421,10 @@ static int sm64_seed_from(SM64* env, const char* path) {
     env->mario = n64_u32(&env->gym, MARIO_STATE_PTR);
     env->trail_count = 0;
     env->trail_frames = 0;
+    env->ep_cell_count = 0;
     env->episode++; /* the cubes this run enters are marked as its own */
     int reached = 0;
+    int last_cube = -1, last_frame = 0;
     n64gym_draw(&env->gym, N64B_GYM_DRAW_NOTHING);
     for (int k = 0; k < count; k++) {
         n64gym_pad(&env->gym, inputs[k].buttons, inputs[k].stick_x, inputs[k].stick_y);
@@ -1973,11 +2438,27 @@ static int sm64_seed_from(SM64* env, const char* path) {
             break;
         }
         int cube = sm64_in_the_world(env) ? sm64_cube(env, sm64_pos(env, 0), sm64_pos(env, 1), sm64_pos(env, 2)) : -1;
+        if (cube >= 0) {
+            if (cube != last_cube) {
+                sm64_step_taken(last_cube, cube, env->trail_frames - last_frame);
+                last_cube = cube;
+                last_frame = env->trail_frames;
+            }
+            if (env->entered[cube] != env->episode) {
+                env->entered[cube] = env->episode;
+                uint32_t visits = __sync_add_and_fetch(&sm64_cube_visits[cube], 1);
+                if (visits == 1) {
+                    __sync_add_and_fetch(&sm64_cubes_explored, 1);
+                    sm64_record_visited_cube(cube);
+                }
+            }
+        }
         int cell = sm64_cell(env, cube);
         if (cell < 0 || env->cell_entered[cell] == env->episode) {
             continue;
         }
         env->cell_entered[cell] = env->episode;
+        sm64_ep_cell_push(env, cell);
         sm64_archive_offer(env, cell);
     }
     if (reached) {
@@ -2041,7 +2522,7 @@ static void sm64_archive_seed(SM64* env) {
     pthread_mutex_unlock(&sm64_seed_lock);
 }
 
-void init(SM64* env) {
+static int sm64_open_game(SM64* env) {
     N64GymOptions options = {
         .host = sm64_setting("SM64_HOST", SM64_HOST),
         .module = sm64_setting("SM64_MODULE", SM64_MODULE),
@@ -2057,12 +2538,47 @@ void init(SM64* env) {
         fprintf(stderr, "sm64: %s\n", env->gym.error);
         fprintf(stderr, "      host   %s\n      module %s\n      rom    %s\n", options.host,
                 options.module, options.rom);
-        exit(1);
+        return 0;
     }
     env->opened = 1;
-    /* Only the frame at the end of a step is ever seen, and Super Mario 64 draws
-     * every frame from nothing, so the others are not drawn. */
     n64gym_draw(&env->gym, N64B_GYM_DRAW_LAST_FRAME);
+    return 1;
+}
+
+/* Load the course savestate with retries and child-process respawn on transient
+ * thread-state mismatch so a single flaky reload never aborts a long run. */
+static void sm64_reload_start(SM64* env, const char* why) {
+    const char* state = sm64_state_path();
+    if (n64gym_load_state(&env->gym, state)) {
+        return;
+    }
+    for (int tries = 0; tries < 10; tries++) {
+        if (!n64gym_step(&env->gym, 1)) break;
+        if (n64gym_load_state(&env->gym, state)) {
+            return;
+        }
+    }
+    fprintf(stderr, "sm64: game %u %s failed (%s); restarting child process\n", env->rng, why, env->gym.error);
+    n64gym_close(&env->gym);
+    env->opened = 0;
+    if (!sm64_open_game(env)) {
+        exit(1);
+    }
+    int loaded = n64gym_load_state(&env->gym, state);
+    for (int tries = 0; !loaded && tries < 30; tries++) {
+        n64gym_step(&env->gym, 1);
+        loaded = n64gym_load_state(&env->gym, state);
+    }
+    if (!loaded) {
+        fprintf(stderr, "sm64: game %u still could not load %s after restart: %s\n", env->rng, state, env->gym.error);
+        exit(1);
+    }
+}
+
+void init(SM64* env) {
+    if (!sm64_open_game(env)) {
+        exit(1);
+    }
     env->entered = (uint32_t*)calloc(NOVELTY_CUBES, sizeof(uint32_t));
     env->cell_entered = (uint32_t*)calloc(CELL_MAX, sizeof(uint32_t));
     env->seed = 0x9E3779B9u ^ (env->rng * 2654435761u);
@@ -2110,6 +2626,9 @@ void init(SM64* env) {
                 state, sm64_level(env), n64_s16(&env->gym, CURR_COURSE_NUM), n64_s16(&env->gym, CURR_ACT_NUM),
                 env->goal.name, env->goal.course->level, env->goal.course->course, env->goal.act);
         exit(1);
+    }
+    if (env->backward > 0.0f && env->demo_waypoint > 0.0f) {
+        sm64_demo_build_waypoints(env);
     }
     if (env->go_explore > 0.0f && env->go_explore_seed) {
         sm64_archive_seed(env);
@@ -2182,22 +2701,29 @@ static void sm64_write_observations(SM64* env, float speed) {
      * the reward is made of it, and a critic that cannot see it cannot predict
      * even an episode that only runs out. */
     obs[OBS_TIME_LEFT] = 1.0f - (float)env->tick / (float)env->clock;
+    obs[OBS_RACING] = env->racing ? 1.0f : 0.0f;
+    obs[OBS_TRAIL_TIME] = env->max_ticks > 0 ? sm64_clamp((float)env->trail_frames / (float)env->max_ticks, 0.0f, 4.0f) : 0.0f;
     if (!env->state) {
         return;
     }
     float x = sm64_pos(env, 0), y = sm64_pos(env, 1), z = sm64_pos(env, 2);
+    int yaw = sm64_face_yaw(env);
+    float s = sinf(sm64_radians(yaw)), c = cosf(sm64_radians(yaw));
+
     obs[OBS_POS_X] = x / 4000.0f;
     obs[OBS_POS_Y] = y / 2000.0f;
     obs[OBS_POS_Z] = z / 4000.0f;
-    obs[OBS_VEL_X] = sm64_vel(env, 0) / 60.0f;
-    obs[OBS_VEL_Y] = sm64_vel(env, 1) / 60.0f;
-    obs[OBS_VEL_Z] = sm64_vel(env, 2) / 60.0f;
+    float vx = sm64_vel(env, 0), vy = sm64_vel(env, 1), vz = sm64_vel(env, 2);
+    obs[OBS_VEL_X] = vx / 60.0f;
+    obs[OBS_VEL_Y] = vy / 60.0f;
+    obs[OBS_VEL_Z] = vz / 60.0f;
+    obs[OBS_VEL_RIGHT] = (vx * c - vz * s) / 60.0f;
+    obs[OBS_VEL_FWD] = (vx * s + vz * c) / 60.0f;
     obs[OBS_FORWARD_VEL] = sm64_forward_vel(env) / 60.0f;
     obs[OBS_SPEED] = speed / 60.0f;
 
-    int yaw = sm64_face_yaw(env);
-    obs[OBS_FACE_SIN] = sinf(sm64_radians(yaw));
-    obs[OBS_FACE_COS] = cosf(sm64_radians(yaw));
+    obs[OBS_FACE_SIN] = s;
+    obs[OBS_FACE_COS] = c;
     obs[OBS_PITCH] = (float)n64_s16(gym, m + M_FACE_ANGLE) / 32768.0f;
     obs[OBS_ROLL] = (float)n64_s16(gym, m + M_FACE_ANGLE + 4) / 32768.0f;
     for (int k = 0; k < 3; k++) {
@@ -2206,8 +2732,12 @@ static void sm64_write_observations(SM64* env, float speed) {
     int slide_yaw = n64_s16(gym, m + M_SLIDE_YAW) - yaw;
     obs[OBS_SLIDE_YAW_SIN] = sinf(sm64_radians(slide_yaw));
     obs[OBS_SLIDE_YAW_COS] = cosf(sm64_radians(slide_yaw));
-    obs[OBS_SLIDE_VEL_X] = sm64_clamp(n64_f32(gym, m + M_SLIDE_VEL_X) / 100.0f, -4.0f, 4.0f);
-    obs[OBS_SLIDE_VEL_Z] = sm64_clamp(n64_f32(gym, m + M_SLIDE_VEL_Z) / 100.0f, -4.0f, 4.0f);
+    float svx = n64_f32(gym, m + M_SLIDE_VEL_X);
+    float svz = n64_f32(gym, m + M_SLIDE_VEL_Z);
+    obs[OBS_SLIDE_VEL_X] = sm64_clamp(svx / 100.0f, -4.0f, 4.0f);
+    obs[OBS_SLIDE_VEL_Z] = sm64_clamp(svz / 100.0f, -4.0f, 4.0f);
+    obs[OBS_SLIDE_VEL_RIGHT] = sm64_clamp((svx * c - svz * s) / 100.0f, -4.0f, 4.0f);
+    obs[OBS_SLIDE_VEL_FWD] = sm64_clamp((svx * s + svz * c) / 100.0f, -4.0f, 4.0f);
     int twirl = n64_s16(gym, m + M_TWIRL_YAW);
     obs[OBS_TWIRL_YAW_SIN] = sinf(sm64_radians(twirl));
     obs[OBS_TWIRL_YAW_COS] = cosf(sm64_radians(twirl));
@@ -2215,10 +2745,9 @@ static void sm64_write_observations(SM64* env, float speed) {
     int intended = n64_s16(gym, m + M_INTENDED_YAW) - yaw;
     obs[OBS_INTENDED_SIN] = sinf(sm64_radians(intended));
     obs[OBS_INTENDED_COS] = cosf(sm64_radians(intended));
-    /* Where the camera is, relative to the way he faces: the same number the
-     * stick is aimed with, so the policy can see the lag in it. */
-    obs[OBS_CAMERA_SIN] = sinf(sm64_radians(env->camera_offset - yaw));
-    obs[OBS_CAMERA_COS] = cosf(sm64_radians(env->camera_offset - yaw));
+    int cam_yaw = sm64_camera_yaw(env);
+    obs[OBS_CAMERA_SIN] = sinf(sm64_radians(cam_yaw - yaw));
+    obs[OBS_CAMERA_COS] = cosf(sm64_radians(cam_yaw - yaw));
 
     float floor_height = n64_f32(gym, m + M_FLOOR_HEIGHT);
     obs[OBS_HEIGHT_ABOVE_FLOOR] = sm64_clamp((y - floor_height) / 500.0f, -4.0f, 4.0f);
@@ -2241,6 +2770,7 @@ static void sm64_write_observations(SM64* env, float speed) {
     obs[OBS_CEIL] = n64_is_ram(n64_u32(gym, m + M_CEIL)) ? 1.0f : 0.0f;
     obs[OBS_WATER] = sm64_clamp(((float)n64_s16(gym, m + M_WATER_LEVEL) - y) / 500.0f, -2.0f, 2.0f);
     obs[OBS_HEALTH] = (float)n64_s16(gym, m + M_HEALTH) / 2176.0f;
+    obs[OBS_COINS] = sm64_clamp((float)n64_s16(gym, m + M_NUM_COINS) / 100.0f, 0.0f, 2.0f);
     obs[OBS_PEAK_ABOVE] = sm64_clamp((n64_f32(gym, m + M_PEAK_HEIGHT) - y) / 1000.0f, -4.0f, 4.0f);
     obs[OBS_FRAMES_SINCE_A] = (float)n64_u8(gym, m + M_FRAMES_SINCE_A) / 255.0f;
     obs[OBS_FRAMES_SINCE_B] = (float)n64_u8(gym, m + M_FRAMES_SINCE_B) / 255.0f;
@@ -2268,6 +2798,14 @@ static void sm64_write_observations(SM64* env, float speed) {
     }
 
     sm64_write_probes(env, &obs[OBS_PROBES]);
+    sm64_write_wall_probes(env, &obs[OBS_WALL_PROBES]);
+    sm64_write_near_objects(env, &obs[OBS_NEAR_OBJECTS]);
+
+    if (n64_s16(gym, HUD_FLAGS) & HUD_FLAG_TIMER) {
+        obs[OBS_HUD_TIMER] = env->max_ticks > 0
+                                 ? sm64_clamp((float)n64_u16(gym, HUD_TIMER) / (float)env->max_ticks, 0.0f, 4.0f)
+                                 : 0.0f;
+    }
 
     if (env->star_known) {
         float dx = env->star_x - x, dy = env->star_y - y, dz = env->star_z - z;
@@ -2275,26 +2813,34 @@ static void sm64_write_observations(SM64* env, float speed) {
         obs[OBS_STAR_DX] = sm64_clamp(dx / 8192.0f, -2.0f, 2.0f);
         obs[OBS_STAR_DY] = sm64_clamp(dy / 8192.0f, -2.0f, 2.0f);
         obs[OBS_STAR_DZ] = sm64_clamp(dz / 8192.0f, -2.0f, 2.0f);
+        obs[OBS_STAR_RIGHT] = sm64_clamp((dx * c - dz * s) / 8192.0f, -2.0f, 2.0f);
+        obs[OBS_STAR_FWD] = sm64_clamp((dx * s + dz * c) / 8192.0f, -2.0f, 2.0f);
         obs[OBS_STAR_DISTANCE] = sm64_clamp(sqrtf(dx * dx + dy * dy + dz * dz) / 8192.0f, 0.0f, 4.0f);
         /* The game's yaw 0 faces +z and 0x4000 faces +x, so atan2(dx, dz) is a yaw. */
         float to_star = atan2f(dx, dz) - sm64_radians(yaw);
         obs[OBS_STAR_SIN] = sinf(to_star);
         obs[OBS_STAR_COS] = cosf(to_star);
-        obs[OBS_STAR_PROGRESS] = sm64_star_way > 0.0f ? 1.0f - env->best_distance / sm64_star_way : 0.0f;
+        if (env->progress_way && sm64_way_start > 0.0f && env->best_way < HUGE_VALF) {
+            obs[OBS_STAR_PROGRESS] = sm64_clamp(1.0f - env->best_way / sm64_way_start, -1.0f, 1.0f);
+        } else {
+            obs[OBS_STAR_PROGRESS] = sm64_star_way > 0.0f ? 1.0f - env->best_distance / sm64_star_way : 0.0f;
+        }
+        float way_now = sm64_way_here(env);
+        obs[OBS_WAY_LEFT] = (sm64_way_start > 0.0f && way_now < HUGE_VALF)
+                                ? sm64_clamp(way_now / sm64_way_start, 0.0f, 2.0f)
+                                : 1.0f;
     }
 }
 
 /* Required function */
 void puf_reset(SM64* env) {
-    if (!n64gym_load_state(&env->gym, sm64_state_path())) {
-        fprintf(stderr, "sm64: could not put the game back: %s\n", env->gym.error);
-        exit(1);
-    }
+    sm64_reload_start(env, "reset");
     env->mario = n64_u32(&env->gym, MARIO_STATE_PTR);
-    env->camera_offset = 0;
+    env->camera_offset = sm64_camera_yaw(env);
     env->had_stick = 0;
     env->trail_count = 0;
     env->trail_frames = 0;
+    env->ep_cell_count = 0;
     env->from_start = 1;
     env->replayed_frames = 0;
 
@@ -2343,6 +2889,7 @@ void puf_reset(SM64* env) {
     env->dialog_frames = 0;
     env->deaths = 0;
     env->last_cube = -1;
+    env->last_cube_tick = env->tick;
     env->last_x = sm64_pos(env, 0);
     env->last_z = sm64_pos(env, 2);
     env->episode++;
@@ -2352,33 +2899,25 @@ void puf_reset(SM64* env) {
     env->best_distance = env->star_known ? sm64_star_distance(env) : 0.0f;
     env->best_way = sm64_way_here(env);
     env->progress_earned = 0.0f;
+    env->demo_idx = 0;
+    if (sm64_demo_pt_count > 0 && env->trail_frames > 0) {
+        while (env->demo_idx < sm64_demo_pt_count && sm64_demo_pts[env->demo_idx].frame <= env->trail_frames) {
+            env->demo_idx++;
+        }
+    }
     sm64_write_observations(env, 0.0f);
 }
 
-/* A death, with respawn on: the game goes back to the savestate and the episode
- * carries on, with the clock where the death left it.
- *
- * The trail goes back with it. The trail is every input since the savestate, and
- * it is what the archive keeps as the way to a place -- so after a load, which
- * leaves the game the savestate to the bit, the way to anywhere is the inputs
- * from here and the trail starts empty again. Everything the archive is offered
- * after a death still replays.
- *
- * An episode that began from a cube in the archive does not go back to that
- * cube. It goes back to where the task starts, because that is the state there
- * is, and it keeps whatever is left of its clock. */
 static void sm64_respawn(SM64* env) {
-    if (!n64gym_load_state(&env->gym, sm64_state_path())) {
-        fprintf(stderr, "sm64: could not put the game back after a death: %s\n", env->gym.error);
-        exit(1);
-    }
+    sm64_reload_start(env, "respawn");
     env->mario = n64_u32(&env->gym, MARIO_STATE_PTR);
-    env->camera_offset = 0;
+    env->camera_offset = sm64_camera_yaw(env);
     env->had_stick = 0;
     env->trail_count = 0;
     env->trail_frames = 0;
     env->deaths++;
     env->last_cube = -1;
+    env->last_cube_tick = env->tick;
     env->last_x = sm64_pos(env, 0);
     env->last_z = sm64_pos(env, 2);
 }
@@ -2577,7 +3116,8 @@ void puf_step(SM64* env) {
         env->top_speed = speed;
     }
 
-    agent->rewards[0] = -step_cost + sm64_novelty(env, x, sm64_pos(env, 1), z) + sm64_progress(env);
+    agent->rewards[0] = -step_cost + sm64_novelty(env, x, sm64_pos(env, 1), z) + sm64_progress(env) +
+                        sm64_demo_waypoint_reward(env);
     env->episode_return += agent->rewards[0];
 
     if (env->tick >= env->clock) {
@@ -2617,10 +3157,12 @@ void puf_close(SM64* env) {
     }
     free(env->entered);
     free(env->cell_entered);
+    free(env->ep_cells);
     free(env->trail);
     env->trail = NULL;
     env->entered = NULL;
     env->cell_entered = NULL;
+    env->ep_cells = NULL;
 }
 
 /* Required function: read this env's settings from [env] in its config, and start its game */
@@ -2662,6 +3204,8 @@ void puf_init(Env* env, Dict* kwargs) {
     env->backward_step = (int)dict_get(kwargs, "backward_step");
     env->backward_rate = (float)dict_get(kwargs, "backward_rate");
     env->backward_start = (int)dict_get(kwargs, "backward_start");
+    env->demo_waypoint = (float)dict_get(kwargs, "demo_waypoint");
+    env->archive_cache = (int)dict_get(kwargs, "archive_cache");
     env->window = (int)dict_get(kwargs, "window");
     env->picture_width = (int)dict_get(kwargs, "picture_width");
     env->picture_height = (int)dict_get(kwargs, "picture_height");
